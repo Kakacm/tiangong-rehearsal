@@ -1,4 +1,4 @@
-"""Physical tracking metrics on the paired robot/human evaluation lanes, through the first fall."""
+"""Physical tracking metrics on the per-encoder evaluation lanes, through the first fall."""
 
 from collections import defaultdict
 
@@ -38,11 +38,14 @@ def clip_balanced_p95(values):
 
 
 class EvaluationMetrics:
-    def __init__(self, bank, initial_xy, quality=False):
+    def __init__(self, bank, initial_xy, quality=False, encoders=("robot", "human")):
         self.bank = bank
         self.initial_xy = initial_xy
         self.clips = len(bank.starts)
-        self.branches = {"robot": slice(0, self.clips), "human": slice(self.clips, 2 * self.clips)}
+        self.lanes = len(encoders) * self.clips
+        self.branches = {
+            name: slice(i * self.clips, (i + 1) * self.clips) for i, name in enumerate(encoders)
+        }
         self.samples = defaultdict(list)
         self.hands = defaultdict(list)
         self.terms = defaultdict(list)
@@ -57,7 +60,7 @@ class EvaluationMetrics:
         for name, value in dict(
             terms, height_stop=height > FALL_HEIGHT, tilt_stop=tilt > FALL_TILT, alive=alive
         ).items():
-            self.terms[name].append(value[: 2 * self.clips].clone())
+            self.terms[name].append(value[: self.lanes].clone())
 
     def observe(self, state, geometry, frame, decoded_hand, alive, contact):
         ref = self.bank.arr
@@ -201,7 +204,7 @@ class EvaluationMetrics:
                 )
                 for key in self.term_names
             }
-        traces.update(tip_mm=data["tips"][:, : 2 * self.clips], axis_deg=data["axis"][:, : 2 * self.clips])
+        traces.update(tip_mm=data["tips"][:, : self.lanes], axis_deg=data["axis"][:, : self.lanes])
         if self.hands:
             for key, name in (
                 ("decoded", "decoded_hand_rad"),

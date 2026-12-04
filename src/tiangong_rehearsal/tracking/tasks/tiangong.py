@@ -28,7 +28,7 @@ class TiangongTrackingTask:
     def __init__(
         self, env, action_mode="legacy", *, body_position_weight=0.0, fall_penalty=0.0, pelvis_drift="exp50"
     ):
-        if action_mode not in ("legacy", "midpoint", "residual", "passthrough"):
+        if action_mode not in ("legacy", "midpoint", "residual", "passthrough", "body"):
             raise ValueError(f"Unknown command interface {action_mode}")
         self.action_mode = action_mode
         if not all(np.isfinite(v) and v >= 0 for v in (body_position_weight, fall_penalty)):
@@ -78,8 +78,11 @@ class TiangongTrackingTask:
         self.hand = [names.index(n) for n in HAND]
         self.head_hand = [names.index(n) for n in (*HEAD, *HAND)]
         self.nonhand = [i for i, n in enumerate(names) if n not in HAND]
-        self.action_dim = 31 if action_mode == "passthrough" else 43
-        if action_mode == "passthrough":
+        self.action_dim = {"passthrough": 31, "body": 29}.get(action_mode, 43)
+        # Axes whose soft limits the policy is charged for; reference-driven axes are excluded.
+        self.limit_axes = list(range(29)) if action_mode == "body" else self.nonhand
+        self.needs_reference = action_mode in ("residual", "body")
+        if action_mode in ("passthrough", "body"):
             if self.hand != list(range(31, 43)) or names[29:31] != HEAD:
                 raise ValueError("Expected DEX 29, neck 2, Revo2 12 drive order")
             self.sole = sole_corners(self.fk)
@@ -121,6 +124,12 @@ class TiangongTrackingTask:
         return x[:, :, :3], rot.quat_to_mat(x[:, :, [6, 3, 4, 5]])
 
     def command(self, a, offset, reference=None, hand_angles=None):
+        if self.action_mode == "body":
+            if a.shape[-1] != 29 or reference is None:
+                raise ValueError("Need 29 body actions and the next reference for the neck and Revo2")
+            body_offset = offset[..., :29] if torch.is_tensor(offset) and offset.ndim else offset
+            body = self.neutral[:29] + self.scale[:29] * a + body_offset
+            return torch.cat((body, reference[..., 29:].detach()), -1).clamp(self.env.lo, self.env.hi)
         if self.action_mode == "passthrough":
             if a.shape[-1] != 31 or hand_angles is None or hand_angles.shape != (*a.shape[:-1], 12):
                 raise ValueError("Need 31 policy actions and 12 angles decoded from the same token")
@@ -161,7 +170,7 @@ class TiangongTrackingTask:
         }
         if self.action_mode != "legacy":
             geom["wrist"] = wrist_points(c, cr, tips, p[..., self.fk.wrists, :], R[..., self.fk.wrists, :, :])
-        if self.action_mode == "passthrough":
+        if self.action_mode in ("passthrough", "body"):
             feet = [3, 6]
             geom["sole"] = geom["bp"][..., feet, :].unsqueeze(-2) + self.sole @ geom["br"][..., feet, :, :].mT
         return geom

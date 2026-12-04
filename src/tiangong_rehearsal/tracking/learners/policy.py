@@ -46,10 +46,10 @@ class ImaginedRollout:
     first_action: Tensor
 
 
-def _sample_start(replay, batch_size, generator, check_grad):
+def _sample_start(replay, batch_size, generator, check_grad, paired):
     times, lanes = replay.sample(batch_size, 1, generator)
     start = replay.fields(times[0], lanes[0], START_FIELDS)
-    if check_grad:
+    if check_grad and paired:
         for _ in range(24):
             full = start["end"] - start["f"] >= HORIZON
             if (full & start["branch"]).any() and (full & ~start["branch"]).any():
@@ -80,7 +80,7 @@ class ActorCriticPolicyLearner:
             frames.append(frame)
             valid.append(requested_frame < start["end"])
             current = states[-1]
-            # The relative root orientation in both encoders must depend on this predicted state.
+            # The relative root orientation in every encoder must depend on this predicted state.
             action, hand, losses = self.policy.commands(
                 bank.window(frame, supervision=True),
                 split(current).rotation,
@@ -89,7 +89,7 @@ class ActorCriticPolicyLearner:
                 auxiliary=True,
                 per_sample=True,
             )
-            reference = bank.arr["q"][frame + 1] if self.task.action_mode == "residual" else None
+            reference = bank.arr["q"][frame + 1] if self.task.needs_reference else None
             command = self.task.command(action, start["offset"], reference, hand)
             applied = scheduled_actions(last_command, command, start["delays"])
             push = (
@@ -145,16 +145,14 @@ class ActorCriticPolicyLearner:
 
     def _gradient_check(self, last_reward, rollout):
         objective = (last_reward * rollout.valid[-1]).mean()
+        encoders = self.policy.encoders
         inputs = (
             rollout.first_action,
-            self.policy.robot.module[0].weight,
-            self.policy.human.module[0].weight,
+            *(getattr(self.policy, name).module[0].weight for name in encoders),
         )
         grads = torch.autograd.grad(objective, inputs, retain_graph=True, allow_unused=False)
-        norms = {
-            name: float(grad.norm())
-            for name, grad in zip(("action_0", "robot_encoder", "human_encoder"), grads)
-        }
+        names = ("action_0", *(f"{name}_encoder" for name in encoders))
+        norms = {name: float(grad.norm()) for name, grad in zip(names, grads)}
         if not all(0 < norm < float("inf") for norm in norms.values()):
             raise FloatingPointError(f"Missing late physical reward gradients {norms}")
         return norms
@@ -194,7 +192,8 @@ class ActorCriticPolicyLearner:
     def update(self, replay, bank, batch_size, generator, check_grad=False):
         self.dynamics.requires_grad_(False)
         self.critic.requires_grad_(False)
-        start = _sample_start(replay, batch_size, generator, check_grad)
+        paired = "human" in self.policy.encoders
+        start = _sample_start(replay, batch_size, generator, check_grad, paired)
         rollout = self.imagine(start, bank, generator)
         context = start["context"].expand(HORIZON, -1, -1)
         current = critic_observation(rollout.states[:-1].detach(), rollout.frames, bank, context)

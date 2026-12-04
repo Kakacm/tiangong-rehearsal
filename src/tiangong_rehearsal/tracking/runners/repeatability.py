@@ -72,11 +72,11 @@ def absolute_gate_intervals(statistics):
 
 
 def repeat_statistics(trials):
-    """The sampling unit is one full replay of the fixed panel, including both branches."""
+    """The sampling unit is one full replay of the fixed panel, including every encoder branch."""
     if not trials:
         raise ValueError("At least one complete replay is required")
     result = {}
-    for branch in ("robot", "human"):
+    for branch in (b for b in ("robot", "human") if b in trials[0]):
         rows = [trial[branch]["quality"] for trial in trials]
         metrics = {}
         for key in rows[0]:

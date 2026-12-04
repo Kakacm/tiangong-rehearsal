@@ -21,6 +21,8 @@
 
 `--preset passthrough_v1` 采用两个 48 维槽，每槽前 32 维用于身体和相机上下文，后 16 维用于该侧手形。旧直通权重仍按 16 + 16 读取。控制解码器读 token 和本体历史，输出身体 29 路和颈部 2 路。运动学解码器从同一 token 还原下一个 20 ms 控制时刻的左右手各 6 个角。手指目标经限幅后走位置执行器，探索噪声只加在 31 路策略动作上。两侧上下文始终参与对齐和循环。遮挡仅屏蔽该手的手形维度和对应监督。[解码器](../src/tiangong_rehearsal/tracking/models/sonic.py) · [手部损失](../src/tiangong_rehearsal/tracking/models/token_losses.py) · [执行命令](../src/tiangong_rehearsal/tracking/tasks/tiangong.py)
 
+`--preset body_v1` 只保留天工编码器，对应原版 SONIC 的机器人动作编码器。它读未来 10 帧 29 个身体关节的位置、速度和相对根朝向，输出 2 × 32 维 token。控制解码器读 token 和 10 帧 93 维本体历史，输出 29 路身体动作；运动学解码器只用于重建损失。颈部 2 路和 Revo2 12 路直接执行下一帧参考角，不进 token、不加探索噪声，奖励也不计手指项和颈部关节项。评测只跑天工一路。头和手的编码器与解码器另行训练。[BodySonic](../src/tiangong_rehearsal/tracking/models/sonic.py) · [执行命令](../src/tiangong_rehearsal/tracking/tasks/tiangong.py) · [启动脚本](../scripts/start_body.sh)
+
 SuperMimic 先将物理转移写入回放，再用连续 8 个状态拟合 7 次转移。策略从回放的起点展开 32 步，每一步都从预测状态构造朝向特征和本体历史。当前控制步的 4 个延时子步目标进入动力学。演员目标用存活概率和 critic 的末态值，critic 用有参考支持的时间步拟合 GAE 目标。PPO 每轮采集 24 步，调用 SONIC 发布版的回报、损失和 KL 调度。[动力学学习](../src/tiangong_rehearsal/tracking/learners/world_model.py) · [策略学习](../src/tiangong_rehearsal/tracking/learners/policy.py) · [PPO](../src/tiangong_rehearsal/tracking/learners/ppo.py)
 
 ## 校准、回放与运维入口
@@ -47,6 +49,6 @@ H20Z 开发启动脚本载入确认过的连续手角权重和预设，在训练
 
 ## 入口与检查点
 
-新一轮训练用 `python -m tiangong_rehearsal.tracking.train --preset passthrough_v1 --method sm` 或 `--method ppo`，用 `--out` 指定输出目录，保存权重的固定片段回放用 `python -m tiangong_rehearsal.tracking.evaluate43`。`--warm-start` 恢复策略、critic 和动力学权重，迭代数按累计轮次计算，优化器和经验回放重新建立。[检查点读写](../src/tiangong_rehearsal/tracking/runners/checkpoints.py)
+新一轮训练用 `python -m tiangong_rehearsal.tracking.train --preset body_v1 --method sm` 或 `--method ppo`（手部直通的旧方案用 `--preset passthrough_v1`），用 `--out` 指定输出目录，保存权重的固定片段回放用 `python -m tiangong_rehearsal.tracking.evaluate43`。`--warm-start` 恢复策略、critic 和动力学权重，迭代数按累计轮次计算，优化器和经验回放重新建立。[检查点读写](../src/tiangong_rehearsal/tracking/runners/checkpoints.py)
 
 `setup.json` 中的 `code_sha256` 与服务器传输清单都递归覆盖训练子包。历史实验的结果和启动参数位于数据目录（`TIANGONG_DATA`）下的 `tracking/` 各运行目录。

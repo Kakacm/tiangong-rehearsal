@@ -44,12 +44,12 @@ scripts/setup_env.sh --assets /path/to/tiangong-rehearsal-assets --deps /path/to
 ```bash
 uv run pytest                                                     # 全部测试；缺少数据时相关用例自动跳过
 uv run python -m tiangong_rehearsal.retarget v01 --shard "$SHARD" --episode 102 --out "$TIANGONG_DATA/v01_102"
-uv run python -m tiangong_rehearsal.tracking.train --preset passthrough_v1 --method sm --out "$TIANGONG_DATA/tracking/run" \
+uv run python -m tiangong_rehearsal.tracking.train --preset body_v1 --method sm --out "$TIANGONG_DATA/tracking/run" \
     --wandb-project tiangong-rehearsal                            # 可选：同步到 W&B
 scripts/server_check.sh --gpu 0                                   # 新服务器的软硬件与测试检查
 ```
 
-训练记录以运行目录中的 `training.jsonl`、`eval-*.json` 和 `result.json` 为准。加 `--wandb-project` 后由 rank 0 同步到 W&B：`train/*` 为每轮回报、终止率、世界模型与策略损失和分项奖励，`time/*` 为各阶段耗时与采样速率，`eval/*` 为周期评测，`baseline/*`、`final/*` 写入 summary。`--wandb-group` 可把一组 SuperMimic / PPO 计时对照归在一起，服务器无外网时设 `WANDB_MODE=offline`，之后用 `wandb sync` 上传。`scripts/start_passthrough.sh` 默认写入 `tiangong-rehearsal` 项目，`WANDB_MODE=disabled` 可关闭。
+训练记录以运行目录中的 `training.jsonl`、`eval-*.json` 和 `result.json` 为准。加 `--wandb-project` 后由 rank 0 同步到 W&B：`train/*` 为每轮回报、终止率、世界模型与策略损失和分项奖励，`time/*` 为各阶段耗时与采样速率，`eval/*` 为周期评测，`baseline/*`、`final/*` 写入 summary。`--wandb-group` 可把一组 SuperMimic / PPO 计时对照归在一起，服务器无外网时设 `WANDB_MODE=offline`，之后用 `wandb sync` 上传。`scripts/start_body.sh` 与 `scripts/start_passthrough.sh` 默认写入 `tiangong-rehearsal` 项目，`WANDB_MODE=disabled` 可关闭。
 
 可选环境变量：`HUMAN1M_CHECKPOINT_A_SHARD`（检查点 A 的 Human-1M shard，供 v0.1 回归测试）、`DEX_RETARGET_ROOT`（DEX 重定向对照）、`TIANGONG_MJCF`（替换默认机器人模型）。
 

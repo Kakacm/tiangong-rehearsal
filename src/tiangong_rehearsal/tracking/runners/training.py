@@ -196,6 +196,7 @@ class TrackingRunner:
             [
                 (branch, scores[branch]["mean_return"], scores[branch]["mean_survival_s"])
                 for branch in ("robot", "human")
+                if branch in scores
             ],
             flush=True,
         )

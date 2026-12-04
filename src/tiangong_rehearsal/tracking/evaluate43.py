@@ -24,13 +24,14 @@ from .tasks.rewards import reward_options
 from .tasks.tiangong import TiangongTrackingTask
 
 
-def common_support(traces, lanes):
+def common_support(traces, lanes, encoders=("robot", "human")):
     data = {
         phase: {k: np.stack([t[k] for t in repeats]) for k in repeats[0]} for phase, repeats in traces.items()
     }
     both = data["before"]["alive"] & data["after"]["alive"]
     result = {}
-    for branch, sl in (("robot", slice(0, lanes)), ("human", slice(lanes, 2 * lanes))):
+    for i, branch in enumerate(encoders):
+        sl = slice(i * lanes, (i + 1) * lanes)
         mask = both[:, :, sl]
         result[branch] = {"mean_common_s": float(mask.sum(1).mean() * 0.02)}
         for phase, fields in data.items():
@@ -214,7 +215,7 @@ def replay(
             else:
                 results[phase] = trials
         if trace and not after_only:
-            results["common_support"] = common_support(traces, len(spans))
+            results["common_support"] = common_support(traces, len(spans), policy.encoders)
         if sha(checkpoint_path) != digest:
             raise ValueError("Policy checkpoint changed during replay")
         atomic_json(output, dict(metadata, **results))

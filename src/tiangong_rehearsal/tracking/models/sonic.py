@@ -13,6 +13,9 @@ from .token_losses import AUX, passthrough_losses, token_losses
 ACT = 43
 PROPRIO = 6 + 3 * ACT
 ROBOT = 2 * ACT + 6
+BODY = 29  # DEX legs, waist and arms; the neck and Revo2 follow their reference directly
+BODY_PROPRIO = 6 + 3 * BODY
+BODY_ROBOT = 2 * BODY + 6
 HUMAN = 10 * 24 + 23 + 6  # leg reference, optical observations and relative root orientation
 TOKEN_SLOTS = 2
 SLOT_DIM = 32
@@ -39,10 +42,20 @@ def _widths(small):
     return (2048, 1024, 512, 512), (2048, 2048, 1024, 1024, 512, 512)
 
 
+def relative_rotation_6d(ref, robot_rotation):
+    relative_rotation = robot_rotation.transpose(-1, -2).unsqueeze(-3) @ ref["root_R"]
+    return relative_rotation[..., :2].flatten(-2)
+
+
+def body_features(ref, robot_rotation):
+    """Per reference frame: 29 body angles, their velocities and the root orientation in the robot pelvis."""
+    rotation_6d = relative_rotation_6d(ref, robot_rotation)
+    return torch.cat((ref["q"][..., :BODY], ref["qd"][..., :BODY], rotation_6d), -1)
+
+
 def features(ref, robot_rotation):
     """Build both encoder inputs relative to the current physical or imagined pelvis."""
-    relative_rotation = robot_rotation.transpose(-1, -2).unsqueeze(-3) @ ref["root_R"]
-    rotation_6d = relative_rotation[..., :2].flatten(-2)
+    rotation_6d = relative_rotation_6d(ref, robot_rotation)
     robot = torch.cat((ref["q"], ref["qd"], rotation_6d), -1)
     legs = torch.cat((ref["q"][..., :12], ref["qd"][..., :12]), -1).flatten(-2)
     human = torch.cat((legs, ref["human"], rotation_6d[..., 0, :]), -1)
@@ -53,6 +66,7 @@ class TokenPolicy(nn.Module):
     """Both encoders emit the same slot layout. Attribute names identify checkpoint weights."""
 
     token_dim = TOKEN_SLOTS * SLOT_DIM
+    encoders = ("robot", "human")
 
     def code(self, h):
         return self.fsq.quantize(h.float()).to(h.dtype) if self.quantized else h.tanh()
@@ -192,7 +206,37 @@ class PassthroughSonic(TokenPolicy):
         return action, hand, losses
 
 
+class BodySonic(TokenPolicy):
+    """SONIC robot-motion encoder over the 29 body joints. The neck and Revo2 are commanded outside the token."""
+
+    action_dim = BODY
+    proprio_dim = BODY_PROPRIO
+    encoders = ("robot",)
+
+    def __init__(self, quantized=False, small=False):
+        super().__init__()
+        encoder, controller = _widths(small)
+        self.robot = block(BODY_ROBOT, SLOT_DIM, encoder, time_in=HISTORY, time_out=TOKEN_SLOTS)
+        self.control = block(self.token_dim + HISTORY * BODY_PROPRIO, BODY, controller)
+        self.kin = block(SLOT_DIM, BODY_ROBOT, encoder, time_in=TOKEN_SLOTS, time_out=HISTORY)
+        self.fsq = self._quantizer()
+        self.quantized = quantized
+        self.aux_weights = {"recon": AUX["recon"]}
+
+    def commands(self, ref, root_R, history, branch=None, auxiliary=False, per_sample=False):
+        target = body_features(ref, root_R)
+        token = self.code(self.robot(target.contiguous()))
+        action = self.control(torch.cat((token.flatten(-2), history.flatten(-2)), -1))
+        losses = {}
+        if auxiliary:
+            reconstruction = (self.kin(token.contiguous()) - target).square().mean((-1, -2))
+            losses = {"recon": reconstruction if per_sample else reconstruction.mean()}
+        return action, None, losses
+
+
 def build_policy(mode, quantized, small, hand_weight=100.0, hand_geometry="landmarks", context_dim=16):
+    if mode == "body":
+        return BodySonic(quantized, small)
     if mode == "passthrough":
         return PassthroughSonic(quantized, small, hand_weight, hand_geometry, context_dim)
     return Sonic(quantized, small)

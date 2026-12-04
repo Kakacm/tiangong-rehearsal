@@ -59,7 +59,7 @@ class PhysicalCollector:
         previous_action = self.previous_action.clone()
         timer = self.domain.timer.clone()
         origin = self.origin_xy.clone()
-        joint_target = self.bank.arr["q"][frame + 1] if self.task.action_mode == "residual" else None
+        joint_target = self.bank.arr["q"][frame + 1] if self.task.needs_reference else None
         command = self.task.command(action, self.domain.offset, joint_target, hand)
         applied, _ = env.step(command)
         push = self.domain.push()

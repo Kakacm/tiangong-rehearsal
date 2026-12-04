@@ -1,4 +1,4 @@
-"""Paired closed-loop evaluation on the same clips and actuator delays for both SONIC encoders."""
+"""Closed-loop evaluation on the same clips and actuator delays for every SONIC encoder."""
 
 import torch
 
@@ -12,12 +12,13 @@ def evaluate(task, bank, policy, seed, horizon, record=False, trace=False, quali
     """Return clip metrics, optionally with a world-model tape or with reward and tracking traces."""
     env = task.env
     clip_count = len(bank.starts)
-    paired = slice(0, 2 * clip_count)
-    if 2 * clip_count > env.count:
-        raise ValueError("Evaluation requires matching robot/human lanes")
+    used = len(policy.encoders) * clip_count
+    paired = slice(0, used)
+    if used > env.count:
+        raise ValueError("Evaluation requires one lane per clip and encoder")
     lanes = torch.arange(env.count, device=env.device)
     clip = lanes % clip_count
-    human_branch = (lanes >= clip_count) & (lanes < 2 * clip_count)
+    human_branch = (lanes >= clip_count) & (lanes < used)
     generator = torch.Generator(device=env.device).manual_seed(seed)
     delays = draw_delays(env.drives, clip_count, generator, env.device)
     env.queue.delay.copy_(delays[clip])
@@ -33,7 +34,7 @@ def evaluate(task, bank, policy, seed, horizon, record=False, trace=False, quali
     duration = torch.zeros(env.count, device=env.device)
     returns = torch.zeros(env.count, device=env.device)
     initial_xy = current[:, :2].clone()
-    metrics = EvaluationMetrics(bank, initial_xy, quality)
+    metrics = EvaluationMetrics(bank, initial_xy, quality, policy.encoders)
     if record:
         tape = {"states": [current[paired].clone()], "applied": [], "alive": []}
 
@@ -42,7 +43,7 @@ def evaluate(task, bank, policy, seed, horizon, record=False, trace=False, quali
         reference = bank.window(frame)
         action, hand, _ = policy.commands(reference, split(current).rotation, history, human_branch)
         next_frame = frame + 1
-        target = bank.arr["q"][next_frame] if task.action_mode == "residual" else None
+        target = bank.arr["q"][next_frame] if task.needs_reference else None
         effective, contact = env.step(task.command(action, 0.0, target, hand), measure=True)
         current = task.read()
         actual = task.geom(*task.actual_fk())

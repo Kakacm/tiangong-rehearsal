@@ -17,6 +17,8 @@ def reward_options(config):
 def reward_ceiling(action_mode):
     if action_mode == "passthrough":
         return 9.5
+    if action_mode == "body":
+        return 9.0
     return 7 if action_mode == "legacy" else 8
 
 
@@ -90,12 +92,13 @@ def _fixed_world_positions(actual, target, links, weight):
     }
 
 
-def _passthrough_terms(task, now, prev, ref, next_frame, position, joints, origin_xy):
+def _standing_terms(task, now, prev, ref, next_frame, position, joints, origin_xy):
     if origin_xy is None:
         raise ValueError("Standing rewards require the physical episode reset XY")
     wrist, orientation = wrist_camera(*(now[key] for key in ("bp", "br", "c", "cr")))
     target, target_orientation = wrist_camera(*(ref[key][next_frame] for key in ("bp", "br", "c", "cr")))
-    upper_error = joints[..., 12:31] - ref["q"][next_frame][..., 12:31]
+    upper = slice(12, task.action_dim)  # waist and arms, plus the neck when the policy commands it
+    upper_error = joints[..., upper] - ref["q"][next_frame][..., upper]
     slip, drift = standing_costs(
         now["sole"], prev["sole"], position, origin_xy, task.env.meta["floor_z"], task.pelvis_drift
     )
@@ -142,7 +145,7 @@ def tracking_reward(
         limit_violation = (joints - center).abs() - radius
     else:
         action_delta = task.scale[: action.shape[-1]] * action_delta
-        axes = task.nonhand
+        axes = task.limit_axes
         limit_violation = (joints[..., axes] - center[axes]).abs() - radius[axes]
     terms.update(
         camera_position=0.5 * (-camera_error / 0.08**2).exp(),
@@ -157,15 +160,15 @@ def tracking_reward(
                 now["bp"], ref["bp"][next_frame], task.position_links, task.body_position_weight
             )
         )
-    if task.action_mode != "legacy":
+    if task.action_mode in ("midpoint", "residual", "passthrough"):
         terms["fingers_camera"] = 0.5 * (-tip_error / 0.025**2).exp().mean((-1, -2))
-        if task.action_mode == "passthrough":
-            terms.update(_passthrough_terms(task, now, prev, ref, next_frame, position, joints, origin_xy))
-        else:
-            wrist_error = (now["wrist"] - ref["wrist"][next_frame]).square().sum(-1)
-            hand_error = joints[..., task.hand] - ref["q"][next_frame][..., task.hand]
-            terms["fingers_wrist"] = 0.5 * (-wrist_error / 0.025**2).exp().mean((-1, -2))
-            terms["hand_joints"] = (-hand_error.square().sum(-1) / 0.2**2).exp()
+    if task.action_mode in ("passthrough", "body"):
+        terms.update(_standing_terms(task, now, prev, ref, next_frame, position, joints, origin_xy))
+    elif task.action_mode != "legacy":
+        wrist_error = (now["wrist"] - ref["wrist"][next_frame]).square().sum(-1)
+        hand_error = joints[..., task.hand] - ref["q"][next_frame][..., task.hand]
+        terms["fingers_wrist"] = 0.5 * (-wrist_error / 0.025**2).exp().mean((-1, -2))
+        terms["hand_joints"] = (-hand_error.square().sum(-1) / 0.2**2).exp()
 
     height, tilt = fall_margins(position, rotation, root, root_rotation)
     fall = (height > FALL_HEIGHT) | (tilt > FALL_TILT)

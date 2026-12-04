@@ -65,6 +65,13 @@ PRESETS = {
         context_dim=32,
         pelvis_drift="pseudo_huber100",
     ),
+    "body_v1": dict(
+        action_mode="body",
+        full_width=True,
+        body_position_weight=1.0,
+        fall_penalty=1.0,
+        pelvis_drift="pseudo_huber100",
+    ),
 }
 
 
@@ -86,7 +93,11 @@ def parse_args(argv=None) -> RunConfig:
     )
     run.add_argument("--warm-start-sha256", help="Expected digest of the warm-start checkpoint")
     policy = parser.add_argument_group("SONIC policy and tracking task")
-    policy.add_argument("--action-mode", choices=("legacy", "midpoint", "residual", "passthrough"))
+    policy.add_argument(
+        "--action-mode",
+        choices=("legacy", "midpoint", "residual", "passthrough", "body"),
+        help="body: the policy commands the 29 DEX joints, the neck and Revo2 follow the reference",
+    )
     policy.add_argument("--hand-weight", type=float)
     policy.add_argument(
         "--context-dim", type=int, choices=(16, 32), help="Body/camera coordinates per passthrough token slot"
