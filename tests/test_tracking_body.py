@@ -43,9 +43,10 @@ def test_token_ignores_neck_hands_and_human_observations():
     torch.testing.assert_close(action, same)
 
 
-def test_reconstruction_trains_encoder_and_follows_predicted_pelvis():
+@pytest.mark.parametrize("quantized", [False, True])
+def test_reconstruction_trains_encoder_and_follows_predicted_pelvis(quantized):
     torch.manual_seed(6)
-    policy = BodySonic(small=True)
+    policy = BodySonic(quantized, small=True)
     ref = reference()
     rotation = torch.linalg.matrix_exp(torch.tensor([[0.0, -0.4, 0.0], [0.4, 0.0, 0.0], [0.0, 0.0, 0.0]]))
     rotation = rotation.expand(3, 3, 3).clone().requires_grad_()
@@ -110,6 +111,8 @@ def test_rewards_skip_fingers_and_neck(env):
 def test_body_preset_builds_body_policy():
     args = parse_args(["--method", "sm", "--out", "run", "--preset", "body_v1"])
     assert (args.action_mode, args.full_width, args.fall_penalty, args.body_position_weight) == ("body", True, 1, 1)
-    assert args.pelvis_drift == "pseudo_huber100"
+    assert args.pelvis_drift == "pseudo_huber100" and args.fsq
     policy = policy_from_config(vars(args) | {"full_width": False})
-    assert isinstance(policy, BodySonic) and not policy.quantized
+    assert isinstance(policy, BodySonic) and policy.quantized
+    assert not parse_args(["--method", "sm", "--out", "run", "--preset", "body_v1", "--no-fsq"]).fsq
+    assert not parse_args(["--method", "sm", "--out", "run", "--preset", "passthrough_v1"]).fsq

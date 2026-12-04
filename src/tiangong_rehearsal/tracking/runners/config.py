@@ -67,6 +67,7 @@ PRESETS = {
     ),
     "body_v1": dict(
         action_mode="body",
+        fsq=True,
         full_width=True,
         body_position_weight=1.0,
         fall_penalty=1.0,
@@ -104,7 +105,7 @@ def parse_args(argv=None) -> RunConfig:
     )
     policy.add_argument("--pelvis-drift", choices=("exp50", "pseudo_huber100"))
     policy.add_argument("--hand-geometry", choices=("landmarks", "retarget"))
-    policy.add_argument("--fsq", action="store_true")
+    policy.add_argument("--fsq", action=argparse.BooleanOptionalAction, help="32-level FSQ token, as in SONIC")
     policy.add_argument("--full-width", action=argparse.BooleanOptionalAction)
     policy.add_argument("--codec", type=Path)
     policy.add_argument(
