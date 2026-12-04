@@ -36,6 +36,7 @@ from .checkpoints import load_warm_start, save_checkpoint, verify_restored
 from .collection import PhysicalCollector
 from .config import RunConfig
 from .evaluation import evaluate
+from .wandb_log import WandbLog
 
 
 class TrackingRunner:
@@ -81,6 +82,7 @@ class TrackingRunner:
         self.collector = PhysicalCollector(self.task, self.bank, self.domain, stream_seed + 19)
         self._initialize_learners(weights, source)
         atomic_json(output / "setup.json", self.summary)
+        self.wandb = WandbLog(config, self.summary, rank)
 
     def _initial_manifest(self, global_counts, codec_digest, index_digest):
         initial_path = self.out / "initial.pt"
@@ -326,7 +328,7 @@ class TrackingRunner:
                     [
                         sys.executable,
                         "-m",
-                        "tracking.evaluate43",
+                        "tiangong_rehearsal.tracking.evaluate43",
                         "--run",
                         str(self.out),
                         "--out",
@@ -348,6 +350,7 @@ class TrackingRunner:
                     ],
                     check=True,
                 )
+                self.wandb.evaluation(iteration, target)
             if self.workers > 1:
                 dist.barrier()
 
@@ -372,6 +375,7 @@ class TrackingRunner:
                 self.peak_device_bytes = max(self.peak_device_bytes, total - free)
                 record = self._record(iteration, rows, terms, world_loss, policy_metric)
                 log.write(json.dumps(record, allow_nan=False) + "\n")
+                self.wandb.train(record, self.phase_seconds)
                 if iteration == 1 or iteration % 10 == 0:
                     print("training", json.dumps(record), flush=True)
                 self._checkpoint_and_evaluate(iteration, phase_iteration)
@@ -402,6 +406,7 @@ class TrackingRunner:
         self._save("final.pt", self.config.iterations, final=True)
         atomic_json(self.out / "result.json", summary)
         self._print_evaluation("after", summary["after"])
+        self.wandb.finish(summary)
 
 
 def run(args: RunConfig):

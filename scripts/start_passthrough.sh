@@ -57,11 +57,12 @@ trap 'echo "$?" >"$out/exit"' EXIT
 export TMPDIR="$PWD/.runtime/tmp" XDG_CACHE_HOME="$PWD/.runtime/cache" CUDA_CACHE_PATH="$PWD/.runtime/cache/cuda"
 export TRITON_CACHE_DIR="$XDG_CACHE_HOME/triton" MPLCONFIGDIR="$XDG_CACHE_HOME/matplotlib" TORCHINDUCTOR_CACHE_DIR="$XDG_CACHE_HOME/inductor"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 PYTHONUNBUFFERED=1 OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
-export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 WANDB_MODE=disabled TOKENIZERS_PARALLELISM=false
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 TOKENIZERS_PARALLELISM=false
 mkdir -p "$TMPDIR" "$CUDA_CACHE_PATH" "$TRITON_CACHE_DIR" "$MPLCONFIGDIR" "$TORCHINDUCTOR_CACHE_DIR"
 "$python_bin" -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=8 \
     --log-dir "$out/torchrun" --redirects 3 --tee 0:3 -m tiangong_rehearsal.tracking.train --preset "$preset" \
     "${init[@]}" --codec-splits "$splits" --reward-terms-every 10 \
+    --wandb-project "${WANDB_PROJECT:-tiangong-rehearsal}" --wandb-name "$(basename "$out")" \
     --method sm --all-train --development --out "$out" --seed 43 --data-seed 1627 --iterations 30000 \
     --envs 512 --buffer-steps 512 --sm-steps 6 --policy-batch 512 --wm-width 768 --wm-batch 256 \
     --wm-updates 10 --warmup 40 --save-every 250 --eval-every 500 --eval-per-vendor 2 --eval-steps 125 --eval-repeats 3

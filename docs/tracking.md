@@ -31,6 +31,7 @@ SuperMimic 先将物理转移写入回放，再用连续 8 个状态拟合 7 次
 | 训练前软硬件检查、生成服务器传输清单 | `bash scripts/server_check.sh --help`、`python -m tiangong_rehearsal.tracking.tools.prepare_server --help` |
 | 导出物理轨迹、回看整机和手形、画回报曲线 | `python -m tiangong_rehearsal.tracking.capture43`、`python -m tiangong_rehearsal.tracking.visualization.policy`、`python -m tiangong_rehearsal.tracking.visualization.hands`、`python -m tiangong_rehearsal.tracking.visualization.rewards` |
 | 手在连续有效段的执行情况 | `python -m tiangong_rehearsal.tracking.tools.hand_eval`、`python -m tiangong_rehearsal.tracking.tools.hand_stats` |
+| 训练曲线同步到 W&B | `--wandb-project`、`--wandb-group`、`--wandb-name`，实现见 [W&B 记录](../src/tiangong_rehearsal/tracking/runners/wandb_log.py) |
 | 扩展清单与独立重复 | `python -m tiangong_rehearsal.tracking.runners.repeatability --help`、`python -m tiangong_rehearsal.tracking.evaluate43 --help` |
 
 H20Z 开发启动脚本载入确认过的连续手角权重和预设，在训练集预留的开发片段看曲线。正式配对用同一份 `--eval-panel runs/tracking/preflight_v1/panel.json`，周期评测另开进程，权重从头初始化。运行源码、数据与设置指纹保存在各自输出目录。[开发启动脚本](../scripts/start_passthrough.sh)

@@ -138,7 +138,7 @@ def replay(
                 args = [
                     sys.executable,
                     "-m",
-                    "tracking.evaluate43",
+                    "tiangong_rehearsal.tracking.evaluate43",
                     "--run",
                     str(directory),
                     "--out",

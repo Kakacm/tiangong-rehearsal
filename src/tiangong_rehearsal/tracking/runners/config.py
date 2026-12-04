@@ -46,6 +46,10 @@ class RunConfig:
     eval_every: int = 0
     save_every: int = 50
     reward_terms_every: int = 0
+    wandb_project: str | None = None
+    wandb_entity: str | None = None
+    wandb_group: str | None = None
+    wandb_name: str | None = None
 
 
 PANEL_REPEATS = 16
@@ -129,6 +133,10 @@ def parse_args(argv=None) -> RunConfig:
     evaluation.add_argument(
         "--reward-terms-every", type=int, help="Interval between per-term physical reward records"
     )
+    evaluation.add_argument("--wandb-project", help="Mirror training records and evaluations to this W&B project")
+    evaluation.add_argument("--wandb-entity", help="W&B team or user; defaults to the logged-in account")
+    evaluation.add_argument("--wandb-group", help="Group related runs, e.g. one SuperMimic/PPO timing pair")
+    evaluation.add_argument("--wandb-name", help="Run name; defaults to the output directory name")
     options = vars(parser.parse_args(argv))
     if "eval_panel" in options:
         options.setdefault("eval_repeats", PANEL_REPEATS)
