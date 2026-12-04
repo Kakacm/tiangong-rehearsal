@@ -1,0 +1,84 @@
+"""Load and verify the policy, critic and dynamics of a previous SuperMimic run."""
+
+import json
+import os
+
+import torch
+
+from ..asset import sha
+
+
+def warm_start(path, expected_sha):
+    digest = sha(path)
+    if expected_sha and digest != expected_sha:
+        raise ValueError("Warm-start checkpoint fingerprint mismatch")
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    iteration = int(checkpoint["iteration"])
+    if iteration < 1 or not all(
+        isinstance(checkpoint.get(k), dict) for k in ("policy", "critic", "dynamics")
+    ):
+        raise ValueError("Expected a trained SuperMimic policy, critic and dynamics")
+    parent = json.loads((path.parent / "setup.json").read_bytes())
+    total = checkpoint.get("cumulative_phys")
+    log = path.parent / "training.jsonl"
+    if total is None and log.is_file():
+        with log.open() as stream:
+            for line in stream:
+                if line.endswith("\n"):
+                    row = json.loads(line)
+                    if row["iteration"] == iteration:
+                        total = row.get("cumulative_phys", row["phys"])
+                        break
+    info = {
+        "checkpoint": str(path),
+        "sha256": digest,
+        "iteration": iteration,
+        "physical_steps": total,
+        "restored": ["policy", "critic", "dynamics"],
+        "fresh": ["optimizers", "replay", "sampling_bins", "simulator", "rng"],
+    }
+    return checkpoint, parent, info
+
+
+def load_warm_start(config, index_digest):
+    if config.warm_start is None:
+        if config.warm_start_sha256:
+            raise ValueError("--warm-start-sha256 needs a checkpoint")
+        return None, {}, None
+    if config.method != "sm" or config.codec:
+        raise ValueError("SuperMimic warm-start loads the codec inside the policy")
+    weights, parent, receipt = warm_start(config.warm_start, config.warm_start_sha256)
+    if receipt["iteration"] >= config.iterations:
+        raise ValueError("--iterations is the cumulative budget and must exceed the saved iteration")
+    for key in ("action_mode", "fsq", "full_width", "wm_width", "hand_geometry"):
+        if parent["config"].get(key) != getattr(config, key):
+            raise ValueError(f"Warm-start model configuration differs for {key}")
+    if config.action_mode == "passthrough" and parent["config"].get("context_dim", 16) != config.context_dim:
+        raise ValueError("Warm-start context_dim differs; a full controller must use its saved token layout")
+    if parent["index_sha256"] != index_digest:
+        raise ValueError("Warm-start reference index differs")
+    return weights, parent, receipt
+
+
+def verify_restored(weights, models, rank):
+    for name, model in models.items():
+        if any(
+            not torch.equal(tensor.detach().cpu(), weights[name][key])
+            for key, tensor in model.state_dict().items()
+        ):
+            raise RuntimeError(f"Warm-start tensor mismatch in {name} on rank {rank}")
+
+
+def save_checkpoint(path, iteration, physical_steps, policy, critic, dynamics, *, final=False, log_std=None):
+    payload = {
+        "iteration": iteration,
+        "cumulative_phys": physical_steps,
+        "policy": policy.state_dict(),
+        "critic": critic.state_dict(),
+        "dynamics": None if dynamics is None else dynamics.state_dict(),
+    }
+    if final:
+        payload["log_std"] = None if log_std is None else log_std.detach()
+    temporary = path.with_suffix(".tmp")
+    torch.save(payload, temporary)
+    os.replace(temporary, path)

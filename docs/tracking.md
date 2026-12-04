@@ -1,0 +1,51 @@
+# 天工 SONIC 跟踪器
+
+从仓库根目录运行 `.venv/bin/python -m tiangong_rehearsal.tracking.train --help`。两种训练方法共用同一个参考窗口、SONIC 策略、Newton 环境和跟踪奖励。`--method sm` 在可微世界模型中展开并更新策略，`--method ppo` 用物理轨迹更新策略。训练配置落在每次运行的 `setup.json`。
+
+## 从哪里读
+
+| 想了解或修改的内容 | 实现 |
+| --- | --- |
+| 训练顺序、单卡与多卡、评测和存盘时机 | [TrackingRunner.learn](../src/tiangong_rehearsal/tracking/runners/training.py) 和 [RunConfig](../src/tiangong_rehearsal/tracking/runners/config.py) |
+| 参考窗口和时钟，按 episode 划分的数据，按回报采样的起点 | [50 Hz 参考索引](../src/tiangong_rehearsal/tracking/reference.py) 和 [参考动作库](../src/tiangong_rehearsal/tracking/tasks/reference_bank.py) |
+| 人侧、天工两路各自如何编码一个动作，怎样取同一个 token 去控制机器人 | [SONIC 策略](../src/tiangong_rehearsal/tracking/models/sonic.py)、[人手特征](../src/tiangong_rehearsal/tracking/models/hand_features.py) 和 [辅助损失](../src/tiangong_rehearsal/tracking/models/token_losses.py) |
+| 世界模型预测哪些量，怎样用物理轨迹训练它 | [状态和观测](../src/tiangong_rehearsal/tracking/tasks/state.py)、[局部增量动力学](../src/tiangong_rehearsal/tracking/models/dynamics.py) 和 [WorldModelLearner](../src/tiangong_rehearsal/tracking/learners/world_model.py) |
+| 想象中每一步用什么参考，梯度如何回到两路编码器，哪里遇到跌倒或片段边界 | [ActorCriticPolicyLearner](../src/tiangong_rehearsal/tracking/learners/policy.py) |
+| PPO 的物理 rollout、优势、minibatch 和上游损失适配 | [物理采样](../src/tiangong_rehearsal/tracking/runners/collection.py) 和 [SonicPPO](../src/tiangong_rehearsal/tracking/learners/ppo.py) |
+| 31 路策略动作和 12 路手指角怎样组合，奖励怎么算 | [天工执行接口](../src/tiangong_rehearsal/tracking/tasks/tiangong.py)、[子步与位置执行器](../src/tiangong_rehearsal/tracking/env.py) 和 [共享奖励](../src/tiangong_rehearsal/tracking/tasks/rewards.py) |
+| 怎么评测同一段动作，怎么统计指尖、手型、接触和提前终止 | [两路物理回放](../src/tiangong_rehearsal/tracking/runners/evaluation.py) 和 [逐段统计](../src/tiangong_rehearsal/tracking/runners/evaluation_metrics.py) |
+
+## 一次控制和一次训练更新
+
+控制频率为 50 Hz。参考库在当前时刻取未来 10 个样本，相邻样本相隔 0.1 s。本体历史是最近 10 个控制步。天工编码器读关节位置、速度和目标根朝向。人侧编码器读腿部参考、头手观测和相对朝向。两种朝向特征均使用这一步的机器人根姿态。量化模式下两路共用 FSQ，连续模式下使用 tanh。[参考窗口](../src/tiangong_rehearsal/tracking/tasks/reference_bank.py) · [特征与编码](../src/tiangong_rehearsal/tracking/models/sonic.py)
+
+`--preset passthrough_v1` 采用两个 48 维槽，每槽前 32 维用于身体和相机上下文，后 16 维用于该侧手形。旧直通权重仍按 16 + 16 读取。控制解码器读 token 和本体历史，输出身体 29 路和颈部 2 路。运动学解码器从同一 token 还原下一个 20 ms 控制时刻的左右手各 6 个角。手指目标经限幅后走位置执行器，探索噪声只加在 31 路策略动作上。两侧上下文始终参与对齐和循环。遮挡仅屏蔽该手的手形维度和对应监督。[解码器](../src/tiangong_rehearsal/tracking/models/sonic.py) · [手部损失](../src/tiangong_rehearsal/tracking/models/token_losses.py) · [执行命令](../src/tiangong_rehearsal/tracking/tasks/tiangong.py)
+
+SuperMimic 先将物理转移写入回放，再用连续 8 个状态拟合 7 次转移。策略从回放的起点展开 32 步，每一步都从预测状态构造朝向特征和本体历史。当前控制步的 4 个延时子步目标进入动力学。演员目标用存活概率和 critic 的末态值，critic 用有参考支持的时间步拟合 GAE 目标。PPO 每轮采集 24 步，调用 SONIC 发布版的回报、损失和 KL 调度。[动力学学习](../src/tiangong_rehearsal/tracking/learners/world_model.py) · [策略学习](../src/tiangong_rehearsal/tracking/learners/policy.py) · [PPO](../src/tiangong_rehearsal/tracking/learners/ppo.py)
+
+## 校准、回放与运维入口
+
+| 用途 | 命令或文件 |
+| --- | --- |
+| 构建参考缓存、拟合并确认手角 | `python -m tiangong_rehearsal.tracking.calibration.data`、`python -m tiangong_rehearsal.tracking.calibration.hands --help` |
+| 训练前软硬件检查、生成服务器传输清单 | `bash scripts/server_check.sh --help`、`python -m tiangong_rehearsal.tracking.tools.prepare_server --help` |
+| 导出物理轨迹、回看整机和手形、画回报曲线 | `python -m tiangong_rehearsal.tracking.capture43`、`python -m tiangong_rehearsal.tracking.visualization.policy`、`python -m tiangong_rehearsal.tracking.visualization.hands`、`python -m tiangong_rehearsal.tracking.visualization.rewards` |
+| 手在连续有效段的执行情况 | `python -m tiangong_rehearsal.tracking.tools.hand_eval`、`python -m tiangong_rehearsal.tracking.tools.hand_stats` |
+| 扩展清单与独立重复 | `python -m tiangong_rehearsal.tracking.runners.repeatability --help`、`python -m tiangong_rehearsal.tracking.evaluate43 --help` |
+
+H20Z 开发启动脚本载入确认过的连续手角权重和预设，在训练集预留的开发片段看曲线。正式配对用同一份 `--eval-panel runs/tracking/preflight_v1/panel.json`，周期评测另开进程，权重从头初始化。运行源码、数据与设置指纹保存在各自输出目录。[开发启动脚本](../scripts/start_passthrough.sh)
+
+## 和上游的对应关系
+
+| 天工实现 | 对应的上游实现 | 工程上的选择 |
+| --- | --- | --- |
+| [双路 token 策略](../src/tiangong_rehearsal/tracking/models/sonic.py) 和 [损失](../src/tiangong_rehearsal/tracking/models/token_losses.py) | SONIC [UniversalTokenModule](https://github.com/NVlabs/GR00T-WholeBodyControl/blob/1e1ec4f5f27e6c3e03048f693bd7c60cce04afda/gear_sonic/trl/modules/universal_token_modules.py)、[发布网络](https://github.com/NVlabs/GR00T-WholeBodyControl/blob/1e1ec4f5f27e6c3e03048f693bd7c60cce04afda/gear_sonic/config/actor_critic/universal_token/all_mlp_v1.yaml)、[token losses](https://github.com/NVlabs/GR00T-WholeBodyControl/blob/1e1ec4f5f27e6c3e03048f693bd7c60cce04afda/gear_sonic/trl/losses/token_losses.py) | 直接使用上游 BaseModule 与 FSQ 库。天工的参考布局、可见性监督和手指解码在本仓库定义。 |
+| [SonicPPO](../src/tiangong_rehearsal/tracking/learners/ppo.py) | SONIC [TRLAuxLossPPOTrainer](https://github.com/NVlabs/GR00T-WholeBodyControl/blob/1e1ec4f5f27e6c3e03048f693bd7c60cce04afda/gear_sonic/trl/trainer/ppo_trainer_aux_loss.py) | 继承上游 trainer，负责将 Newton 的 rollout 整理成其 minibatch。 |
+| [世界模型](../src/tiangong_rehearsal/tracking/models/dynamics.py)、[世界模型 learner](../src/tiangong_rehearsal/tracking/learners/world_model.py)、[策略 learner](../src/tiangong_rehearsal/tracking/learners/policy.py) 和 [运行器](../src/tiangong_rehearsal/tracking/runners/training.py) | 官方 SuperMimic [models](https://github.com/HybridRobotics/supermimic/blob/5fb92297ab4fe3d86629d9f0c635334791bb0d5f/src/supermimic/models.py)、[WM learner](https://github.com/HybridRobotics/supermimic/blob/5fb92297ab4fe3d86629d9f0c635334791bb0d5f/src/supermimic/learners/wm_learner.py)、[policy learner](https://github.com/HybridRobotics/supermimic/blob/5fb92297ab4fe3d86629d9f0c635334791bb0d5f/src/supermimic/learners/policy_learner.py)、[runner](https://github.com/HybridRobotics/supermimic/blob/5fb92297ab4fe3d86629d9f0c635334791bb0d5f/src/supermimic/runners/supermimic_runner.py) | 按模型、监督学习和想象策略更新分工。优化器复用官方实现，43 路帧内增量、延时、参考段边界和两路监督适配天工。 |
+| [资产](../src/tiangong_rehearsal/tracking/asset.py)、[Newton 后端](../src/tiangong_rehearsal/tracking/env.py) 和 [物理随机化](../src/tiangong_rehearsal/tracking/tasks/domain_randomization.py) | DEX [系统辨识](../assets/robots/dex/dex_identified.json) 和 IsaacLab 快照 | 使用已辨识的 29 路身体参数和浮动基座，补充颈部与 Revo2。 |
+
+## 入口与检查点
+
+新一轮训练用 `python -m tiangong_rehearsal.tracking.train --preset passthrough_v1 --method sm` 或 `--method ppo`，用 `--out` 指定输出目录，保存权重的固定片段回放用 `python -m tiangong_rehearsal.tracking.evaluate43`。`--warm-start` 恢复策略、critic 和动力学权重，迭代数按累计轮次计算，优化器和经验回放重新建立。[检查点读写](../src/tiangong_rehearsal/tracking/runners/checkpoints.py)
+
+`setup.json` 中的 `code_sha256` 与服务器传输清单都递归覆盖训练子包。历史实验的结果和启动参数位于数据目录（`TIANGONG_DATA`）下的 `tracking/` 各运行目录。

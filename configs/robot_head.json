@@ -1,0 +1,9 @@
+{
+  "neck_urdf": "assets/robots/tiangong3/urdf/tiangong3.urdf",
+  "head_pitch_range_deg": [-15.0, 45.0],
+  "head_pitch_positive": "optical_axis_down",
+  "head_yaw_range_deg": null,
+  "lens": "assets/cameras/head_factory.json",
+  "lens_stream": "color",
+  "optical_from_cad": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+}

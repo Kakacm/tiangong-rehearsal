@@ -1,0 +1,29 @@
+# Environments and local links created by scripts/setup_env.sh
+.venv/
+/external
+/data
+/assets
+
+# Run outputs and caches
+/runs/
+.runtime/
+*.pt
+*.ckpt
+*.npz
+*.npy
+*.mp4
+wandb/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+/build/
+/dist/
+.pytest_cache/
+.ruff_cache/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store

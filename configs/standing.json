@@ -1,0 +1,10 @@
+{
+  "source": "DEX_MOSAIC/source/whole_body_tracking/whole_body_tracking/robots/dex_evt.py ArticulationCfg.InitialStateCfg; dex_dvt.py specifies the same pose",
+  "root_xyz_wxyz": [0, 0, 0.95, 1, 0, 0, 0],
+  "joints_rad": {
+    "hip_pitch_l_joint": -0.25, "knee_pitch_l_joint": 0.5, "ankle_pitch_l_joint": -0.25,
+    "hip_pitch_r_joint": -0.25, "knee_pitch_r_joint": 0.5, "ankle_pitch_r_joint": -0.25,
+    "shoulder_roll_l_joint": 0.3, "elbow_pitch_l_joint": -0.3,
+    "shoulder_roll_r_joint": -0.3, "elbow_pitch_r_joint": -0.3
+  }
+}
