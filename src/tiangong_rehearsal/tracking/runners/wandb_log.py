@@ -69,11 +69,11 @@ class WandbLog:
         data["time/steps_per_s"] = record["phys"] / max(record["elapsed_s"], 1e-9)
         self.run.log(data, step=record["iteration"])
 
-    def evaluation(self, iteration, path: Path):
+    def evaluation(self, iteration, path: Path, prefix="eval"):
         if self.run is None:
             return
         trials = json.loads(path.read_bytes())["after"]
-        self.run.log({f"eval/{k}": v for k, v in repeat_mean(trials).items()}, step=iteration)
+        self.run.log({f"{prefix}/{k}": v for k, v in repeat_mean(trials).items()}, step=iteration)
 
     def finish(self, summary):
         if self.run is None:

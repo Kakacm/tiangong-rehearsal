@@ -32,7 +32,7 @@ def test_named_preset_and_legacy_codec_shape(tmp_path):
         "retarget",
     )
     assert reward_options(vars(args)) == dict(
-        pelvis_drift="pseudo_huber100", body_position_weight=1, fall_penalty=2
+        pelvis_drift="pseudo_huber100", body_position_weight=1, fall_penalty=2, reward_profile="v1"
     )
     panel_run = parse_args(required + ["--preset", "passthrough_v1", "--eval-panel", "panel.json"])
     assert panel_run.full_width and panel_run.eval_repeats == PANEL_REPEATS

@@ -83,8 +83,11 @@ def replay(
     quality=False,
     expected_sha256=None,
     independent=False,
+    long=False,
 ):
     setup = json.loads((directory / "setup.json").read_bytes())
+    if long and (panel or independent or not setup.get("long_heldout")):
+        raise ValueError("Long replays use the run's own long-horizon clips, without a panel")
     checkpoint_path = directory / checkpoint_name
     digest = sha(checkpoint_path)
     if expected_sha256 and digest != expected_sha256:
@@ -100,7 +103,7 @@ def replay(
     quality = quality or panel is not None
     cfg = setup["config"]
     index_path = OUT / "index.json"
-    held = setup["heldout"]
+    held = setup["long_heldout"] if long else setup["heldout"]
     if panel:
         saved_panel = setup.get("eval_panel_sha256")
         if saved_panel and sha(panel) != saved_panel:
@@ -241,6 +244,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--expected-sha256", help="Archived policy checkpoint digest; required for detached weights"
     )
+    parser.add_argument("--long", action="store_true", help="Replay the run's long-horizon drift clips")
     args = parser.parse_args()
     replay(
         args.run,
@@ -255,4 +259,5 @@ if __name__ == "__main__":
         args.quality,
         args.expected_sha256,
         args.independent_repeats,
+        args.long,
     )

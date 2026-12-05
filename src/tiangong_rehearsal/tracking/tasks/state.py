@@ -52,9 +52,28 @@ def history_step(h, obs):
     return torch.cat((h[..., 1:, :], obs.unsqueeze(-2)), -2)
 
 
-def critic_observation(s, frame, bank, context):
-    """Privileged joint errors and target root orientation, shared by both critics."""
+def reset_offset(s, origin_xy, limit=0.5):
+    """Episode reset XY in the robot's heading frame, clamped to the drift termination radius."""
+    position, rotation, *_ = split(s)
+    heading = torch.nn.functional.normalize(rotation[..., :2, 0], dim=-1, eps=1e-6)
+    offset = origin_xy - position[..., :2]
+    local = torch.stack(
+        (
+            (heading * offset).sum(-1),
+            heading[..., 0] * offset[..., 1] - heading[..., 1] * offset[..., 0],
+        ),
+        -1,
+    )
+    length = (local.square().sum(-1, keepdim=True) + 1e-12).sqrt()
+    return local * (limit / length.clamp_min(limit))
+
+
+def critic_observation(s, frame, bank, context, origin_xy=None):
+    """Privileged joint errors, target root orientation and optionally the reset offset, for both critics."""
     _, rotation, _, _, joints, _ = split(s)
     reference_rotation = bank.arr["root_R"][frame]
     relative_rotation = (rotation.mT @ reference_rotation)[..., :2].flatten(-2)
-    return torch.cat((invariant(s), bank.arr["q"][frame] - joints, relative_rotation, context), -1)
+    parts = [invariant(s), bank.arr["q"][frame] - joints, relative_rotation, context]
+    if origin_xy is not None:
+        parts.append(reset_offset(s, origin_xy))
+    return torch.cat(parts, -1)

@@ -64,11 +64,23 @@ class ActorCriticPolicyLearner:
         self.policy = policy
         self.task = task
         self.dynamics = dynamics
-        self.critic = mlp([96 + 43 + 6 + ctx_dim, 256, 192, 1]).to(task.device)
+        self.lr = lr
+        offset_dim = 2 if task.critic_offset else 0
+        self.critic = mlp([96 + 43 + 6 + ctx_dim + offset_dim, 256, 192, 1]).to(task.device)
         self.actor_optimizers = learner_utils.build_optimizers(
             [policy], lr, betas=(0.9, 0.95), device=task.device
         )
         self.critic_optimizers = learner_utils.build_optimizers([self.critic], lr, device=task.device)
+
+    def scale_actor_lr(self, factor):
+        lr = self.lr * factor
+        for optimizer in self.actor_optimizers:
+            for group in optimizer.param_groups:
+                if torch.is_tensor(group["lr"]):
+                    group["lr"].fill_(lr)
+                else:
+                    group["lr"] = lr
+        return lr
 
     def imagine(self, start, bank, generator):
         history, last_command = start["hist"], start["last_cmd"]
@@ -196,8 +208,11 @@ class ActorCriticPolicyLearner:
         start = _sample_start(replay, batch_size, generator, check_grad, paired)
         rollout = self.imagine(start, bank, generator)
         context = start["context"].expand(HORIZON, -1, -1)
-        current = critic_observation(rollout.states[:-1].detach(), rollout.frames, bank, context)
-        tail = critic_observation(rollout.states[-1], rollout.frames[-1] + 1, bank, context[-1])
+        origin = start["origin_xy"].expand(HORIZON, -1, -1) if self.task.critic_offset else None
+        current = critic_observation(rollout.states[:-1].detach(), rollout.frames, bank, context, origin)
+        tail = critic_observation(
+            rollout.states[-1], rollout.frames[-1] + 1, bank, context[-1], origin[-1] if origin is not None else None
+        )
         max_return = self.task.reward_max * DT / (1 - GAMMA)
         bootstrap = self.critic(tail).squeeze(-1).clamp(max=max_return)
         loss, actor_reward = self._actor_objective(rollout, start, bootstrap)

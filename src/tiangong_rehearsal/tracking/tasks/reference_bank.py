@@ -210,8 +210,15 @@ def select_reference_spans(index, config, index_digest):
         held = panel_spans(loads(config.eval_panel.read_bytes()), index, index_digest, config.eval_steps)
     else:
         held = pick_records(evaluation_index, split, config.eval_per_vendor, seed, config.eval_steps + 1)
+    long_held = []
+    if config.long_eval_steps:
+        taken = {record["source"] for record, _ in held}
+        long_index = {"records": [r for r in evaluation_index["records"] if r["source"] not in taken]}
+        long_held = pick_records(
+            long_index, split, config.long_eval_per_vendor, seed + 1, config.long_eval_steps + 1
+        )
     if config.development and not config.codec_splits:
-        reserved = {record["source"] for record, _ in held}
+        reserved = {record["source"] for record, _ in held + long_held}
         train_index = {"records": [record for record in index["records"] if record["source"] not in reserved]}
     training = pick_records(
         train_index,
@@ -220,4 +227,4 @@ def select_reference_spans(index, config, index_digest):
         config.data_seed,
         2 if config.all_train else 34,
     )
-    return training, held
+    return training, held, long_held

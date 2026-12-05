@@ -6,7 +6,7 @@ import warp as wp
 
 from ..asset import HAND, HEAD
 from .kinematics import CollisionProxy, Kinematics, mesh_points, wrist_points
-from .rewards import imagined_actor_reward, reward_ceiling, tracking_reward
+from .rewards import REWARD_PROFILES, imagined_actor_reward, reward_ceiling, tracking_reward
 from .state import rot, split, state
 
 
@@ -26,7 +26,14 @@ class TiangongTrackingTask:
     """Apply policy commands in Newton and evaluate shared kinematics and rewards in either rollout."""
 
     def __init__(
-        self, env, action_mode="legacy", *, body_position_weight=0.0, fall_penalty=0.0, pelvis_drift="exp50"
+        self,
+        env,
+        action_mode="legacy",
+        *,
+        body_position_weight=0.0,
+        fall_penalty=0.0,
+        pelvis_drift="exp50",
+        reward_profile="v1",
     ):
         if action_mode not in ("legacy", "midpoint", "residual", "passthrough", "body"):
             raise ValueError(f"Unknown command interface {action_mode}")
@@ -35,10 +42,16 @@ class TiangongTrackingTask:
             raise ValueError("Body position weight and fall penalty must be finite and nonnegative")
         self.body_position_weight = body_position_weight
         self.fall_penalty = fall_penalty
-        if pelvis_drift not in ("exp50", "pseudo_huber100"):
+        if pelvis_drift not in ("exp50", "exp150", "pseudo_huber100"):
             raise ValueError(f"Unknown pelvis drift cost {pelvis_drift}")
+        if reward_profile not in REWARD_PROFILES:
+            raise ValueError(f"Unknown reward profile {reward_profile}")
+        if reward_profile != "v1" and action_mode not in ("passthrough", "body"):
+            raise ValueError("Standing reward profiles need a standing command interface")
         self.pelvis_drift = pelvis_drift
-        self.reward_max = reward_ceiling(action_mode) + body_position_weight
+        self.reward_profile = reward_profile
+        self.critic_offset = reward_profile == "v2"
+        self.reward_max = reward_ceiling(action_mode) + body_position_weight + (reward_profile == "v2")
         self.env = env
         self.device = env.device
         self.fk = Kinematics(device=self.device)

@@ -8,8 +8,9 @@ import torch
 from tiangong_rehearsal.tracking.asset import ASSET
 from tiangong_rehearsal.tracking.models.sonic import BodySonic, policy_from_config
 from tiangong_rehearsal.tracking.runners.config import parse_args
+from tiangong_rehearsal.tracking.runners.training import TrackingRunner
 from tiangong_rehearsal.tracking.tasks.kinematics import Kinematics
-from tiangong_rehearsal.tracking.tasks.state import DT, proprio, state
+from tiangong_rehearsal.tracking.tasks.state import DT, proprio, reset_offset, rot, split, state
 from tiangong_rehearsal.tracking.tasks.tiangong import TiangongTrackingTask as Task
 
 
@@ -116,3 +117,64 @@ def test_body_preset_builds_body_policy():
     assert isinstance(policy, BodySonic) and policy.quantized
     assert not parse_args(["--method", "sm", "--out", "run", "--preset", "body_v1", "--no-fsq"]).fsq
     assert not parse_args(["--method", "sm", "--out", "run", "--preset", "passthrough_v1"]).fsq
+
+
+def standing_pose(task, offset=(0.0, 0.0), velocity=(0.0, 0.0, 0.0)):
+    q = task.neutral[None].clone()
+    p = torch.tensor([[offset[0], offset[1], 1.0]])
+    s = state(p, torch.eye(3)[None], torch.tensor([velocity]), p * 0, q, q * 0)
+    return s, task.imagined_geom(s)
+
+
+def test_v2_terms_score_still_feet_planar_speed_and_drift(env):
+    task = Task(env, "body", body_position_weight=1.0, fall_penalty=1.0, pelvis_drift="exp150", reward_profile="v2")
+    assert task.reward_max == 11.0 and task.critic_offset
+    s, g = standing_pose(task)
+    arr = {k: v.repeat(2, *([1] * (v.ndim - 1))) for k, v in g.items()}
+    arr.update(root_p=s[:, :3].repeat(2, 1), root_R=torch.eye(3).repeat(2, 1, 1), q=split(s).joint_pos.repeat(2, 1))
+    bank = SimpleNamespace(arr=arr)
+    a = torch.zeros(1, 29)
+    origin = torch.zeros(1, 2)
+
+    def score(state_, now, prev=g):
+        return task.reward(state_, now, prev, bank, torch.tensor([0]), a, a, True, origin)
+
+    reward, fall, alive, parts = score(s, g)
+    positive = sum(v.item() for v in parts.values() if v.item() > 0) / DT
+    assert positive == pytest.approx(task.reward_max, abs=1e-4) and not fall.item()
+    for key in ("root_planar_velocity", "upper_joints_coarse", "wrist_position_coarse", "feet_planted"):
+        assert key in parts
+    moving, _ = standing_pose(task, velocity=(0.1, 0.0, 0.3))
+    assert score(moving, g)[-1]["root_planar_velocity"].item() / DT == pytest.approx(math.exp(-1), rel=1e-5)
+    stepped = dict(g, bp=g["bp"].clone())
+    stepped["bp"][:, 3, 0] -= 0.002  # left ankle moved 2 mm in the previous step, i.e. 0.1 m/s
+    planted = score(s, g, stepped)[-1]["feet_planted"].item() / DT
+    assert planted == pytest.approx(0.25 * math.expm1(-1), rel=1e-5)
+    near, g_near = standing_pose(task, offset=(0.3, 0.0))
+    _, fall_near, _, parts_near = score(near, g_near)
+    assert not fall_near.item()
+    assert parts_near["pelvis_xy"].item() / DT == pytest.approx(math.expm1(-4), rel=1e-5)
+    far, g_far = standing_pose(task, offset=(0.0, 0.6))
+    _, fall_far, alive_far, parts_far = score(far, g_far)
+    assert fall_far.item() and alive_far.item() < 0.01 and parts_far["fall_event"].item() == -1.0
+
+
+def test_critic_sees_clamped_reset_offset_in_heading_frame():
+    facing_y = rot.so3_exp(torch.tensor([[0.0, 0.0, math.pi / 2]]))
+    s = state(torch.zeros(1, 3), facing_y, torch.zeros(1, 3), torch.zeros(1, 3), torch.zeros(1, 43), torch.zeros(1, 43))
+    torch.testing.assert_close(reset_offset(s, torch.tensor([[2.0, 0.0]])), torch.tensor([[0.0, -0.5]]), atol=1e-6, rtol=0)
+    torch.testing.assert_close(reset_offset(s, torch.tensor([[0.0, 0.2]])), torch.tensor([[0.2, 0.0]]), atol=1e-6, rtol=0)
+    origin = torch.zeros(1, 2, requires_grad=True)
+    assert torch.isfinite(torch.autograd.grad(reset_offset(s, origin).sum(), origin)[0]).all()
+
+
+def test_body_v2_preset_and_actor_rate_schedule():
+    args = parse_args(["--method", "sm", "--out", "run", "--preset", "body_v2", "--iterations", "20000"])
+    assert (args.reward_profile, args.pelvis_drift, args.lr_decay_start, args.long_eval_steps) == ("v2", "exp150", 10000, 1500)
+    runner = object.__new__(TrackingRunner)
+    runner.config = args
+    assert runner._lr_factor(10000) == 1.0
+    assert runner._lr_factor(15000) == pytest.approx(0.55)
+    assert runner._lr_factor(20000) == pytest.approx(0.1)
+    runner.config = parse_args(["--method", "sm", "--out", "run", "--preset", "body_v1"])
+    assert runner._lr_factor(29999) == 1.0

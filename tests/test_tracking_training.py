@@ -64,6 +64,7 @@ def test_local_state_delta_and_both_encoder_inputs_follow_predicted_rotation():
 def test_standing_site_xy_changes_neither_shared_reward_nor_termination():
     task = object.__new__(Task)
     task.action_mode = "legacy"
+    task.reward_profile = "v1"
     task.body_position_weight = 0.
     task.fall_penalty = 0.
     task.env = SimpleNamespace(lo=torch.full((43,),-1.), hi=torch.ones(43))

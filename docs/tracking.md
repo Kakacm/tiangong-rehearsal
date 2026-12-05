@@ -23,6 +23,16 @@
 
 `--preset body_v1` 只保留天工编码器，对应原版 SONIC 的机器人动作编码器。它读未来 10 帧 29 个身体关节的位置、速度和相对根朝向，输出 2 × 32 维 token，默认与 SONIC 一样用 32 级 FSQ（`--no-fsq` 改回 tanh）。控制解码器读 token 和 10 帧 93 维本体历史，输出 29 路身体动作；运动学解码器只用于重建损失。颈部 2 路和 Revo2 12 路直接执行下一帧参考角，不进 token、不加探索噪声，奖励也不计手指项和颈部关节项。评测只跑天工一路。头和手的编码器与解码器另行训练。[BodySonic](../src/tiangong_rehearsal/tracking/models/sonic.py) · [执行命令](../src/tiangong_rehearsal/tracking/tasks/tiangong.py) · [启动脚本](../scripts/start_body.sh)
 
+`--preset body_v2` 沿用 `body_v1` 的网络与执行接口，只改奖励和训练流程，针对 `body_v1` 的长时漂移与后期退化：
+- **骨盆偏移**：改为有界的 `exp(−d²/0.15²) − 1`。骨盆离开回合起点超过 0.5 m 时按跌倒终止，同样扣 1。
+- **新增惩罚**：骨盆水平速度项（尺度 0.1 m/s，权重 1），以及不论是否接触都计入的双踝水平速度与离地高度项（权重 0.5）。
+- **上半身和双腕**：拆成粗、细两半，粗的一半在训练早期误差大时提供梯度。
+- **critic 观测**：加入航向系下的起点偏移，钳在 0.5 m。
+- **学习率**：演员学习率从第 10,000 轮起余弦衰减到 10%。
+- **评测**：每次周期评测额外保存 `checkpoint-XXXXXX.pt`。每 2,000 轮另起进程跑一次 1,500 步（30 s）的长时漂移评测，片段与训练、常规评测都不重叠，结果写入 `long-*.json`，W&B 前缀为 `long/`。
+
+[奖励](../src/tiangong_rehearsal/tracking/tasks/rewards.py) · [起点偏移](../src/tiangong_rehearsal/tracking/tasks/state.py) · [运行器](../src/tiangong_rehearsal/tracking/runners/training.py)
+
 SuperMimic 先将物理转移写入回放，再用连续 8 个状态拟合 7 次转移。策略从回放的起点展开 32 步，每一步都从预测状态构造朝向特征和本体历史。当前控制步的 4 个延时子步目标进入动力学。演员目标用存活概率和 critic 的末态值，critic 用有参考支持的时间步拟合 GAE 目标。PPO 每轮采集 24 步，调用 SONIC 发布版的回报、损失和 KL 调度。[动力学学习](../src/tiangong_rehearsal/tracking/learners/world_model.py) · [策略学习](../src/tiangong_rehearsal/tracking/learners/policy.py) · [PPO](../src/tiangong_rehearsal/tracking/learners/ppo.py)
 
 ## 校准、回放与运维入口
@@ -49,6 +59,16 @@ H20Z 开发启动脚本载入确认过的连续手角权重和预设，在训练
 
 ## 入口与检查点
 
-新一轮训练用 `python -m tiangong_rehearsal.tracking.train --preset body_v1 --method sm` 或 `--method ppo`（手部直通的旧方案用 `--preset passthrough_v1`），用 `--out` 指定输出目录，保存权重的固定片段回放用 `python -m tiangong_rehearsal.tracking.evaluate43`。`--warm-start` 恢复策略、critic 和动力学权重，迭代数按累计轮次计算，优化器和经验回放重新建立。[检查点读写](../src/tiangong_rehearsal/tracking/runners/checkpoints.py)
+新一轮训练用 `python -m tiangong_rehearsal.tracking.train --preset body_v2 --method sm` 或 `--method ppo`（手部直通的旧方案用 `--preset passthrough_v1`），用 `--out` 指定输出目录，保存权重的固定片段回放用 `python -m tiangong_rehearsal.tracking.evaluate43`。`--warm-start` 恢复策略、critic 和动力学权重，迭代数按累计轮次计算，优化器和经验回放重新建立。[检查点读写](../src/tiangong_rehearsal/tracking/runners/checkpoints.py)
 
 `setup.json` 中的 `code_sha256` 与服务器传输清单都递归覆盖训练子包。历史实验的结果和启动参数位于数据目录（`TIANGONG_DATA`）下的 `tracking/` 各运行目录。
+
+### 全动作库闭环评测
+
+```bash
+.venv/bin/python -m tiangong_rehearsal.tracking.evaluate_corpus --run <运行目录> --out <输出目录> --gpus 0 1
+```
+
+默认选周期评测平均回报最高、且权重仍在磁盘上的检查点（`checkpoint-XXXXXX.pt`），也可用 `--checkpoint` 指定。按运行配置重建训练、周期评测和长时评测所用的源 episode，其余片段记为 `eval_split` 或 `unused`。索引中每个至少有一个控制步的连续片段都从首帧闭环运行，直到参考结束或跌倒。骨盆漂移只记录、不终止，因此带漂移终止训练的运行可以和旧运行直接比较。`--roles` 限定片段类别，`--max-seconds` 截断长片段，`--sample` 抽取固定种子的子集用于快速检查。
+
+输出三份文件：`spans.csv` 每段一行，记录终止、路径长度、直线度、起点 50 mm 内帧占比，以及各指标的均值和 P95；`summary.json` 按类别给出逐帧均值、P50 和 P95，以及 5–300 s 各时刻的漂移分位数；`drift.png` 是漂移随时间的曲线。身体位置误差取 14 个连杆，分世界系和各自骨盆系两种；双腕误差在各自头部相机系中计算。[全库评测](../src/tiangong_rehearsal/tracking/evaluate_corpus.py)

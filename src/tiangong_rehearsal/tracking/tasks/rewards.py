@@ -11,7 +11,13 @@ def reward_options(config):
         body_position_weight=config.get("body_position_weight", 0.0),
         fall_penalty=config.get("fall_penalty", 0.0),
         pelvis_drift=config.get("pelvis_drift", "exp50"),
+        reward_profile=config.get("reward_profile", "v1"),
     )
+
+
+REWARD_PROFILES = ("v1", "v2")
+DRIFT_LIMIT = 0.5  # v2 ends an episode once the pelvis leaves the reset XY by this far, in metres
+FEET = [3, 6]  # ankle_roll links in the 14 tracked bodies
 
 
 def reward_ceiling(action_mode):
@@ -47,6 +53,8 @@ def standing_costs(now, previous, pelvis, origin, floor, drift_profile="exp50"):
     offset_sq = (pelvis[..., :2] - origin).square().sum(-1)
     if drift_profile == "exp50":
         return slip, torch.expm1(-offset_sq / 0.05**2)
+    if drift_profile == "exp150":
+        return slip, torch.expm1(-offset_sq / 0.15**2)
     if drift_profile != "pseudo_huber100":
         raise ValueError(f"Unknown pelvis drift cost {drift_profile}")
     # 1 - sqrt(1 + (d / 0.10 m)^2), rationalized for small displacements.
@@ -102,12 +110,39 @@ def _standing_terms(task, now, prev, ref, next_frame, position, joints, origin_x
     slip, drift = standing_costs(
         now["sole"], prev["sole"], position, origin_xy, task.env.meta["floor_z"], task.pelvis_drift
     )
-    return {
-        "wrist_position": 0.5 * (-(wrist - target).square().sum(-1) / 0.04**2).exp().sum(-1),
+    wrist_sq = (wrist - target).square().sum(-1)
+    terms = {
+        "wrist_position": 0.5 * (-wrist_sq / 0.04**2).exp().sum(-1),
         "wrist_orientation": 0.5 * (-wrist_angle_sq(orientation, target_orientation) / 0.3**2).exp().sum(-1),
         "upper_joints": (-upper_error.square().sum(-1) / 0.3**2).exp(),
         "foot_slip": slip,
         "pelvis_xy": drift,
+    }
+    if task.reward_profile == "v2":
+        # Coarse halves keep a gradient while the fine halves are still saturated.
+        mean_sq = upper_error.square().mean(-1)
+        terms.update(
+            wrist_position=0.25 * (-wrist_sq / 0.04**2).exp().sum(-1),
+            wrist_position_coarse=0.25 * (-wrist_sq / 0.15**2).exp().sum(-1),
+            upper_joints=0.5 * (-mean_sq / 0.1**2).exp(),
+            upper_joints_coarse=0.5 * (-mean_sq / 0.3**2).exp(),
+        )
+    return terms
+
+
+def _planted_terms(now, prev, ref, frame, velocity, rotation):
+    """The reference pelvis and both feet are still: charge planar pelvis speed and any foot motion."""
+    next_frame = frame + 1
+    yaw = rot.yaw_mat(rotation @ ref["root_R"][next_frame].mT)
+    target_velocity = matvec(yaw, ref["root_p"][next_frame] - ref["root_p"][frame]) / DT
+    planar_sq = (velocity[..., :2] - target_velocity[..., :2]).square().sum(-1)
+    foot_target = matvec(yaw.unsqueeze(-3), ref["bp"][next_frame][..., FEET, :] - ref["bp"][frame][..., FEET, :])
+    foot_velocity_sq = ((now["bp"][..., FEET, :2] - prev["bp"][..., FEET, :2] - foot_target[..., :2]) / DT).square()
+    foot_height = now["bp"][..., FEET, 2] - ref["bp"][next_frame][..., FEET, 2]
+    foot_cost = foot_velocity_sq.sum(-1) / 0.1**2 + foot_height.square() / 0.02**2
+    return {
+        "root_planar_velocity": (-planar_sq / 0.1**2).exp(),
+        "feet_planted": 0.5 * torch.expm1(-foot_cost).mean(-1),
     }
 
 
@@ -127,7 +162,7 @@ def tracking_reward(
     """Score the transition ending at frame + 1. All leading axes (time, batch) are preserved."""
     ref = bank.arr
     next_frame = frame + 1
-    position, rotation, _, _, joints, _ = split(next_state)
+    position, rotation, velocity, _, joints, _ = split(next_state)
     root, root_rotation = ref["root_p"][next_frame], ref["root_R"][next_frame]
     terms = _body_terms(now, prev, ref, frame, position, rotation)
     tip_error = (now["tips"] - ref["tips"][next_frame]).square().sum(-1)
@@ -164,6 +199,8 @@ def tracking_reward(
         terms["fingers_camera"] = 0.5 * (-tip_error / 0.025**2).exp().mean((-1, -2))
     if task.action_mode in ("passthrough", "body"):
         terms.update(_standing_terms(task, now, prev, ref, next_frame, position, joints, origin_xy))
+        if task.reward_profile == "v2":
+            terms.update(_planted_terms(now, prev, ref, frame, velocity, rotation))
     elif task.action_mode != "legacy":
         wrist_error = (now["wrist"] - ref["wrist"][next_frame]).square().sum(-1)
         hand_error = joints[..., task.hand] - ref["q"][next_frame][..., task.hand]
@@ -173,6 +210,10 @@ def tracking_reward(
     height, tilt = fall_margins(position, rotation, root, root_rotation)
     fall = (height > FALL_HEIGHT) | (tilt > FALL_TILT)
     alive = torch.sigmoid((FALL_HEIGHT - height) / 0.02) * torch.sigmoid((FALL_TILT - tilt) / 0.04)
+    if task.reward_profile == "v2":
+        drift = ((position[..., :2] - origin_xy).square().sum(-1) + 1e-12).sqrt()
+        fall = fall | (drift > DRIFT_LIMIT)
+        alive = alive * torch.sigmoid((DRIFT_LIMIT - drift) / 0.02)
     reward = sum(terms.values()) * DT
     if task.fall_penalty:
         event = -task.fall_penalty * fall.to(reward.dtype)

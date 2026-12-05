@@ -1,8 +1,10 @@
 """Collect in Newton and train the shared SONIC policy with SuperMimic or released PPO."""
 
 import json
+import math
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import time
@@ -49,7 +51,11 @@ class TrackingRunner:
         self.out = output
         self.task = TiangongTrackingTask(env, config.action_mode, **reward_options(vars(config)))
         weights, parent, source = warm_start
-        training, held = spans
+        training, held, long_held = spans
+        self.long_heldout = [
+            {key: record[key] for key in ("archive", "sha256", "split", "source", "vendor")} | span
+            for record, span in long_held
+        ]
         global_counts = {
             "spans": len(training),
             "windows": sum(span["windows"] for _, span in training),
@@ -123,6 +129,7 @@ class TrackingRunner:
             },
             "selection": self.bank.manifest,
             "heldout": self.held.manifest,
+            "long_heldout": self.long_heldout,
         }
 
     def _initialize_policy(self, weights, parent):
@@ -152,7 +159,7 @@ class TrackingRunner:
         if self.config.method == "ppo":
             from ..learners.ppo import SonicPPO
 
-            self.ppo = SonicPPO(self.policy, ctx_dim, device)
+            self.ppo = SonicPPO(self.policy, ctx_dim, device, self.task.critic_offset)
             self.critic = self.ppo.value
             broadcast_parameters(self.critic)
             return
@@ -222,7 +229,15 @@ class TrackingRunner:
         self.phase_seconds[label] += now - start
         return now
 
-    def _update(self, rows, phase_iteration, start):
+    def _lr_factor(self, iteration):
+        """Cosine decay from 1 to 0.1 between lr_decay_start and the final iteration."""
+        cfg = self.config
+        if not cfg.lr_decay_start or iteration <= cfg.lr_decay_start:
+            return 1.0
+        progress = min(1.0, (iteration - cfg.lr_decay_start) / max(1, cfg.iterations - cfg.lr_decay_start))
+        return 0.1 + 0.45 * (1 + math.cos(math.pi * progress))
+
+    def _update(self, rows, iteration, phase_iteration, start):
         world_loss, policy_metric = None, None
         cfg = self.config
         if self.ppo is not None:
@@ -234,6 +249,7 @@ class TrackingRunner:
             world_loss = float(loss)
             start = self._end_phase("world_model", start)
             if phase_iteration > cfg.warmup:
+                self.actor_lr = self.actor_learner.scale_actor_lr(self._lr_factor(iteration))
                 check = self.gradient_evidence is None and phase_iteration >= cfg.warmup + 8
                 policy_metric, evidence = self.actor_learner.update(
                     self.replay, self.bank, cfg.policy_batch, self.generator, check_grad=check
@@ -267,6 +283,8 @@ class TrackingRunner:
             "policy": policy_metric,
             "elapsed_s": time.monotonic() - self.train_start,
         }
+        if self.dynamics is not None and self.config.lr_decay_start:
+            record["actor_lr"] = self.actor_lr
         if terms:
             values = torch.stack([torch.stack(series).mean() for series in terms.values()])
             if self.workers > 1:
@@ -324,36 +342,48 @@ class TrackingRunner:
             self._save("checkpoint.pt", iteration)
         if evaluate_now:
             if self.rank == 0:
+                # checkpoint.pt is overwritten at the next save; every evaluated policy stays replayable.
+                snapshot = f"checkpoint-{iteration:06d}.pt"
+                shutil.copyfile(self.out / "checkpoint.pt", self.out / snapshot)
                 target = self.out / f"eval-{iteration:06d}.json"
-                subprocess.run(
-                    [
-                        sys.executable,
-                        "-m",
-                        "tiangong_rehearsal.tracking.evaluate43",
-                        "--run",
-                        str(self.out),
-                        "--out",
-                        str(target),
-                        "--checkpoint",
-                        "checkpoint.pt",
-                        "--after-only",
-                        "--envs",
-                        str(max(self.nominal + 1, 32)),
-                        "--horizon",
-                        str(cfg.eval_steps),
-                        "--repeats",
-                        str(cfg.eval_repeats),
-                        *(
-                            ["--panel", str(cfg.eval_panel), "--quality", "--independent-repeats"]
-                            if cfg.eval_panel
-                            else []
-                        ),
-                    ],
-                    check=True,
+                self._replay(
+                    snapshot,
+                    target,
+                    cfg.eval_steps,
+                    cfg.eval_repeats,
+                    ["--panel", str(cfg.eval_panel), "--quality", "--independent-repeats"] if cfg.eval_panel else [],
                 )
                 self.wandb.evaluation(iteration, target)
+                if cfg.long_eval_steps and iteration % cfg.long_eval_every == 0:
+                    long_target = self.out / f"long-{iteration:06d}.json"
+                    self._replay(snapshot, long_target, cfg.long_eval_steps, 1, ["--long", "--quality"])
+                    self.wandb.evaluation(iteration, long_target, prefix="long")
             if self.workers > 1:
                 dist.barrier()
+
+    def _replay(self, checkpoint, target, horizon, repeats, extra):
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "tiangong_rehearsal.tracking.evaluate43",
+                "--run",
+                str(self.out),
+                "--out",
+                str(target),
+                "--checkpoint",
+                checkpoint,
+                "--after-only",
+                "--envs",
+                str(max(self.nominal + 1, 32)),
+                "--horizon",
+                str(horizon),
+                "--repeats",
+                str(repeats),
+                *extra,
+            ],
+            check=True,
+        )
 
     def learn(self):
         cfg = self.config
@@ -361,6 +391,7 @@ class TrackingRunner:
         self.phase_seconds = {"physics": 0.0, "world_model": 0.0, "policy_critic": 0.0}
         self.physical_steps = self.world_updates = self.policy_updates = self.peak_device_bytes = 0
         self.gradient_evidence = None
+        self.actor_lr = self.actor_learner.lr if self.dynamics is not None else None
         with (self.out / "training.jsonl").open("w", buffering=1) as log:
             for iteration in range(self.start_iteration + 1, cfg.iterations + 1):
                 phase_iteration = iteration - self.start_iteration
@@ -371,7 +402,7 @@ class TrackingRunner:
                 start = time.monotonic()
                 rows = self._collect(terms)
                 start = self._end_phase("physics", start)
-                world_loss, policy_metric = self._update(rows, phase_iteration, start)
+                world_loss, policy_metric = self._update(rows, iteration, phase_iteration, start)
                 free, total = torch.cuda.mem_get_info()
                 self.peak_device_bytes = max(self.peak_device_bytes, total - free)
                 record = self._record(iteration, rows, terms, world_loss, policy_metric)

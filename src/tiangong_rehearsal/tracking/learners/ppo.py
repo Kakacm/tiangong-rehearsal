@@ -9,17 +9,18 @@ from torch import nn
 from ...third_party.gear_sonic.trl.trainer.ppo_trainer_aux_loss import TRLAuxLossPPOTrainer
 from ..distributed import average_gradients, size
 from ..models.dynamics import mlp
-from ..models.sonic import PassthroughSonic, Sonic
+from ..models.sonic import TokenPolicy
 from ..tasks.state import critic_observation, split
 
 
 class SonicPPO(TRLAuxLossPPOTrainer):
     rollout_steps = 24
 
-    def __init__(self, policy: Sonic | PassthroughSonic, ctx_dim, device):
+    def __init__(self, policy: TokenPolicy, ctx_dim, device, critic_offset=False):
         # Upstream consumes these settings in _compute_returns, _compute_loss and the KL scheduler.
         self.policy = policy
-        self.value = mlp([96 + 43 + 6 + ctx_dim, 384, 256, 128, 1]).to(device)
+        self.critic_offset = critic_offset
+        self.value = mlp([96 + 43 + 6 + ctx_dim + 2 * critic_offset, 384, 256, 128, 1]).to(device)
         self.log_std = nn.Parameter(
             torch.full((policy.action_dim,), float(torch.tensor(0.05).log()), device=device)
         )
@@ -39,16 +40,22 @@ class SonicPPO(TRLAuxLossPPOTrainer):
         self.aux_loss_scale = 1.0
         self.config = {}
 
-    def critic_input(self, s, f, bank, ctx):
-        return critic_observation(s, f, bank, ctx)
-
     @torch.no_grad()
     def _advantages(self, rows, bank):
-        fields = ("hist", "s", "s1", "branch", "a", "mu", "sigma", "done", "f", "context", "r")
+        fields = ("hist", "s", "s1", "branch", "a", "mu", "sigma", "done", "f", "context", "r", "origin_xy")
         batch = {key: torch.stack([row[key] for row in rows]) for key in fields}
-        observations = critic_observation(batch["s"], batch["f"], bank, batch["context"])
+        origin = batch["origin_xy"] if self.critic_offset else None
+        observations = critic_observation(batch["s"], batch["f"], bank, batch["context"], origin)
         values = self.value(observations)
-        tail = self.value(critic_observation(batch["s1"][-1], batch["f"][-1] + 1, bank, batch["context"][-1]))
+        tail = self.value(
+            critic_observation(
+                batch["s1"][-1],
+                batch["f"][-1] + 1,
+                bank,
+                batch["context"][-1],
+                origin[-1] if origin is not None else None,
+            )
+        )
         returns, advantages = self._compute_returns(
             values, tail, {"rewards": batch["r"].unsqueeze(-1), "dones": batch["done"].unsqueeze(-1)}
         )

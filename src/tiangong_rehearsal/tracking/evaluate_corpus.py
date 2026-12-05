@@ -1,0 +1,437 @@
+"""Closed-loop tracking over every evaluable span of the reference index, each from its own first frame.
+
+A span runs until its reference ends or the robot physically falls. Pelvis drift is measured, never
+used to stop a run, so runs trained with drift termination stay comparable with earlier ones.
+"""
+
+import argparse
+import csv
+import json
+import os
+import subprocess
+import sys
+from dataclasses import fields
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+from .asset import sha
+from .reference import OUT, atomic_json
+from .runners.config import RunConfig
+from .tasks.reference_bank import select_reference_spans
+
+METRICS = (
+    "drift_mm",
+    "body_world_mm",
+    "body_local_mm",
+    "joint_rms_deg",
+    "axis_deg",
+    "wrist_camera_mm",
+    "planar_speed_mps",
+)
+ROLES = ("heldout", "long_heldout", "train", "eval_split", "unused")
+ELAPSED_S = (5, 10, 30, 60, 120, 300)
+NEAR_START_MM = 50
+DRIFT_LIMIT_MM = 500
+CONTROL_HZ = 50
+
+
+def evaluation_return(report):
+    return float(np.mean([trial["robot"]["mean_return"] for trial in report["after"]]))
+
+
+def select_checkpoint(run, name=None):
+    """The best periodic evaluation whose exact weights are still on disk, unless a file is named."""
+    reports = sorted(
+        (
+            dict(iteration=int(path.stem[5:]), mean_return=evaluation_return(report), sha256=report["final_sha256"])
+            for path in run.glob("eval-[0-9]*.json")
+            for report in [json.loads(path.read_bytes())]
+        ),
+        key=lambda row: (-row["mean_return"], row["iteration"]),
+    )
+    best = reports[0] if reports else None
+    if name:
+        path = run / name
+        digest = sha(path)
+        match = next((row for row in reports if row["sha256"] == digest), None)
+        return path, dict(selection="explicit", evaluation=match, best_evaluation=best)
+    files = {sha(path): path for path in sorted(run.glob("*.pt")) if path.name != "initial.pt"}
+    for row in reports:
+        if row["sha256"] in files:
+            return files[row["sha256"]], dict(selection="best_available", evaluation=row, best_evaluation=best)
+    raise ValueError("No saved checkpoint matches a periodic evaluation; pass --checkpoint")
+
+
+def run_config(setup, codec_splits=None, eval_panel=None):
+    """The run's configuration with current defaults for fields added after it was trained."""
+    values = {field.name: field.default for field in fields(RunConfig)} | setup["config"]
+    for key, override in (("codec_splits", codec_splits), ("eval_panel", eval_panel)):
+        values[key] = override or (Path(values[key]) if values[key] else None)
+    if values["eval_panel"] and sha(values["eval_panel"]) != setup.get("eval_panel_sha256"):
+        raise ValueError("Evaluation panel differs from the one used in training")
+    return SimpleNamespace(**values)
+
+
+def source_roles(index, config, digest):
+    training, held, long_held = select_reference_spans(index, config, digest)
+    roles = {}
+    for role, spans in (("heldout", held), ("long_heldout", long_held), ("train", training)):
+        for record, _ in spans:
+            roles.setdefault(record["source"], role)
+    return roles
+
+
+def plan_spans(index, roles, keep, sample, seed):
+    """[record, span, role] for every span with at least one control transition, longest first."""
+    rows = []
+    for i, record in enumerate(index["records"]):
+        role = roles.get(record["source"], "eval_split" if record["split"] == "eval" else "unused")
+        if role in keep:
+            rows.extend([i, j, role] for j, span in enumerate(record["spans"]) if span["windows"] >= 2)
+    if sample and sample < len(rows):
+        chosen = np.random.default_rng(seed).choice(len(rows), sample, replace=False)
+        rows = [rows[i] for i in sorted(chosen)]
+    windows = lambda row: index["records"][row[0]]["spans"][row[1]]["windows"]
+    return sorted(rows, key=lambda row: (-windows(row), row[0], row[1]))
+
+
+@torch.no_grad()
+def rollout(task, bank, policy, delays, max_steps=None):
+    """Return per-step metrics (T, spans, M), the scored-step mask (T, spans), falls and path lengths."""
+    from .tasks.rewards import FALL_HEIGHT, FALL_TILT, fall_margins, wrist_camera
+    from .tasks.state import history_step, proprio, split
+
+    env, ref = task.env, bank.arr
+    spans = len(bank.starts)
+    lanes = torch.arange(env.count, device=env.device)
+    clip = lanes % spans
+    env.queue.delay.copy_(delays[clip])
+    frame = bank.starts[clip].clone()
+    last = bank.ends[clip]
+    steps = last - frame if max_steps is None else (last - frame).clamp(max=max_steps)
+    task.reset_pose(bank, frame, lanes)
+    current = task.read()
+    previous_action = torch.zeros(env.count, task.action_dim, device=env.device)
+    history = proprio(current, previous_action, task.neutral)[:, None].expand(-1, 10, -1).clone()
+    origin = current[:, :2].clone()
+    previous_xy = origin.clone()
+    alive = torch.ones(env.count, dtype=torch.bool, device=env.device)
+    fell = torch.zeros_like(alive)
+    path = torch.zeros(env.count, device=env.device)
+    robot_branch = torch.zeros_like(alive)
+    body = task.fk.body_indices
+    values, masks, chunks = [], [], []
+    for t in range(int(steps[:spans].max())):
+        reference = bank.window(frame)
+        action, hand, _ = policy.commands(reference, split(current).rotation, history, robot_branch)
+        next_frame = torch.minimum(frame + 1, last)
+        target = ref["q"][next_frame] if task.needs_reference else None
+        env.step(task.command(action, 0.0, target, hand))
+        current = task.read()
+        position, rotation, velocity, _, joints, _ = split(current)
+        p, R = task.actual_fk()
+        bp, br = p[:, body], R[:, body]
+        camera, camera_rotation, _ = task.fk.observations(p, R)
+        ref_bp, ref_br = ref["bp"][next_frame], ref["br"][next_frame]
+        local = (bp - bp[:, :1]) @ br[:, 0]
+        ref_local = (ref_bp - ref_bp[:, :1]) @ ref_br[:, 0]
+        axis, ref_axis = camera_rotation[..., 2], ref["cr"][next_frame][..., 2]
+        wrist = wrist_camera(bp, br, camera, camera_rotation)[0]
+        ref_wrist = wrist_camera(ref_bp, ref_br, ref["c"][next_frame], ref["cr"][next_frame])[0]
+        scored = alive & (t < steps)
+        values.append(
+            torch.stack(
+                (
+                    1000 * (position[:, :2] - origin).norm(dim=-1),
+                    1000 * (bp - ref_bp).norm(dim=-1).mean(-1),
+                    1000 * (local - ref_local).norm(dim=-1).mean(-1),
+                    torch.rad2deg((joints[:, :29] - ref["q"][next_frame][:, :29]).square().mean(-1).sqrt()),
+                    torch.rad2deg(
+                        torch.atan2(torch.linalg.cross(axis, ref_axis).norm(dim=-1), (axis * ref_axis).sum(-1))
+                    ),
+                    1000 * (wrist - ref_wrist).norm(dim=-1).mean(-1),
+                    velocity[:, :2].norm(dim=-1),
+                ),
+                -1,
+            )[:spans]
+        )
+        masks.append(scored[:spans])
+        path += torch.where(scored, (position[:, :2] - previous_xy).norm(dim=-1), 0.0)
+        previous_xy = position[:, :2].clone()
+        height, tilt = fall_margins(position, rotation, ref["root_p"][next_frame], ref["root_R"][next_frame])
+        fall = scored & ((height > FALL_HEIGHT) | (tilt > FALL_TILT))
+        fell |= fall
+        alive &= ~fall
+        history = history_step(history, proprio(current, action, task.neutral))
+        previous_action = action
+        frame = next_frame
+        if len(values) == 1024:
+            chunks.append((torch.stack(values).cpu(), torch.stack(masks).cpu()))
+            values, masks = [], []
+    if values:
+        chunks.append((torch.stack(values).cpu(), torch.stack(masks).cpu()))
+    return (
+        torch.cat([v for v, _ in chunks]).numpy(),
+        torch.cat([m for _, m in chunks]).numpy(),
+        fell[:spans].cpu().numpy(),
+        path[:spans].cpu().numpy(),
+        steps[:spans].cpu().numpy(),
+    )
+
+
+def span_rows(manifest, roles, values, scored, fell, path, planned):
+    """One summary row and a once-per-second drift trace for each span of a rollout batch."""
+    rows, traces = [], []
+    drift = METRICS.index("drift_mm")
+    for i, span in enumerate(manifest):
+        valid = scored[:, i]
+        series = values[valid, i]
+        final_drift = float(series[-1, drift])
+        row = dict(
+            source=span["source"],
+            vendor=span["vendor"],
+            split=span["split"],
+            role=roles[i],
+            start=span["start"],
+            planned_steps=int(planned[i]),
+            steps=int(valid.sum()),
+            fell=bool(fell[i]),
+            final_drift_mm=final_drift,
+            path_m=float(path[i]),
+            straightness=final_drift / 1000 / float(path[i]) if path[i] > 1e-3 else 0.0,
+            near_start_ratio=float((series[:, drift] < NEAR_START_MM).mean()),
+        )
+        for k, name in enumerate(METRICS):
+            row[f"{name}_mean"] = float(series[:, k].mean())
+            row[f"{name}_p95"] = float(np.percentile(series[:, k], 95))
+        row["drift_mm_max"] = float(series[:, drift].max())
+        rows.append(row)
+        traces.append(series[CONTROL_HZ - 1 :: CONTROL_HZ, drift].astype(np.float32))
+    return rows, traces
+
+
+def worker(plan_path, shard, part):
+    from isaaclab.app import launch_simulation
+
+    from .env import TrackingEnv, draw_delays, physics_config
+    from .models.sonic import policy_from_config
+    from .tasks.domain_randomization import DomainRandomization
+    from .tasks.reference_bank import ReferenceMotionBank
+    from .tasks.rewards import reward_options
+    from .tasks.tiangong import TiangongTrackingTask
+
+    plan = json.loads(plan_path.read_bytes())
+    setup = json.loads((Path(plan["run"]) / "setup.json").read_bytes())
+    cfg = setup["config"]
+    index_path = OUT / "index.json"
+    if sha(index_path) != setup["index_sha256"]:
+        raise ValueError("Local reference index differs from the run's")
+    records = json.loads(index_path.read_bytes())["records"]
+    rows = plan["spans"][shard :: plan["shards"]]
+    torch.manual_seed(cfg["seed"])
+    torch.set_num_threads(2)
+    torch.set_float32_matmul_precision("high")
+    device = "cuda:0"
+    sim = physics_config(device)
+    summaries, traces, frames, frame_roles = [], [], [], []
+    with launch_simulation(sim, {"device": device}):
+        env = TrackingEnv(sim, plan["envs"], seed=cfg["seed"])
+        if env.meta["xml_sha256"] != setup["asset"]:
+            raise ValueError("Physical asset fingerprint mismatch")
+        task = TiangongTrackingTask(env, cfg["action_mode"], **reward_options(cfg))
+        DomainRandomization(env, env.count, cfg["seed"] + 13)
+        policy = policy_from_config(cfg).to(device)
+        checkpoint = Path(plan["checkpoint"])
+        if sha(checkpoint) != plan["checkpoint_sha256"]:
+            raise ValueError("Checkpoint changed after selection")
+        policy.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True)["policy"])
+        generator = torch.Generator(device=device).manual_seed(cfg["data_seed"] + 2 + shard)
+        for begin in range(0, len(rows), plan["envs"]):
+            batch = sorted(rows[begin : begin + plan["envs"]])
+            selection = [(records[i], records[i]["spans"][j]) for i, j, _ in batch]
+            bank = ReferenceMotionBank(selection, task.fk, device, task.action_mode, task.reward_max)
+            delays = draw_delays(env.drives, len(selection), generator, device)
+            values, scored, fell, path, planned = rollout(task, bank, policy, delays, plan["max_steps"])
+            roles = [role for *_, role in batch]
+            batch_rows, batch_traces = span_rows(bank.manifest, roles, values, scored, fell, path, planned)
+            summaries += batch_rows
+            traces += batch_traces
+            frames.append(values[scored])
+            role_ids = np.array([ROLES.index(role) for role in roles], dtype=np.int8)
+            frame_roles.append(np.broadcast_to(role_ids, scored.shape)[scored])
+            print(f"shard {shard}: {begin + len(batch)}/{len(rows)} spans", flush=True)
+    np.savez(
+        part,
+        frames=np.concatenate(frames).astype(np.float32),
+        roles=np.concatenate(frame_roles),
+        traces=np.concatenate(traces) if traces else np.zeros(0, np.float32),
+        trace_lengths=np.array([len(t) for t in traces], dtype=np.int64),
+        summaries=np.frombuffer(json.dumps(summaries).encode(), dtype=np.uint8),
+    )
+
+
+def describe(values):
+    return {
+        name: dict(
+            mean=float(values[:, k].mean()),
+            p50=float(np.percentile(values[:, k], 50)),
+            p95=float(np.percentile(values[:, k], 95)),
+        )
+        for k, name in enumerate(METRICS)
+    } if len(values) else None
+
+
+def summarize(rows, frames, frame_roles, traces):
+    drift = frames[:, METRICS.index("drift_mm")]
+    groups = {"all": slice(None)} | {role: frame_roles == ROLES.index(role) for role in ROLES}
+    summary = {}
+    for name, mask in groups.items():
+        members = [i for i, row in enumerate(rows) if name == "all" or row["role"] == name]
+        if not members:
+            continue
+        elapsed = {}
+        for seconds in ELAPSED_S:
+            at = [traces[i][seconds - 1] for i in members if len(traces[i]) >= seconds]
+            reached = [i for i in members if rows[i]["planned_steps"] >= seconds * CONTROL_HZ]
+            elapsed[f"{seconds}s"] = dict(
+                spans=len(reached),
+                standing=len(at),
+                drift_p50_mm=float(np.percentile(at, 50)) if at else None,
+                drift_p95_mm=float(np.percentile(at, 95)) if at else None,
+            )
+        planned = sum(rows[i]["planned_steps"] for i in members)
+        summary[name] = dict(
+            spans=len(members),
+            sources=len({rows[i]["source"] for i in members}),
+            hours=planned / CONTROL_HZ / 3600,
+            completed_ratio=float(np.mean([not rows[i]["fell"] for i in members])),
+            step_ratio=sum(rows[i]["steps"] for i in members) / planned,
+            near_start_ratio=float((drift[mask] < NEAR_START_MM).mean()),
+            beyond_limit_ratio=float((drift[mask] > DRIFT_LIMIT_MM).mean()),
+            frames=describe(frames[mask]),
+            drift_at=elapsed,
+        )
+    return summary
+
+
+def plot(summary, path):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    figure, axis = plt.subplots(figsize=(7, 4))
+    for role, data in summary.items():
+        points = [(int(k[:-1]), v["drift_p50_mm"], v["drift_p95_mm"]) for k, v in data["drift_at"].items() if v["standing"]]
+        if points:
+            seconds, p50, p95 = zip(*points)
+            line = axis.plot(seconds, p50, marker="o", label=f"{role} P50")[0]
+            axis.plot(seconds, p95, marker="x", linestyle="--", color=line.get_color(), label=f"{role} P95")
+    axis.set(xscale="log", yscale="log", xlabel="time since span start (s)", ylabel="pelvis XY drift (mm)")
+    axis.axhline(DRIFT_LIMIT_MM, color="grey", linewidth=0.8)
+    axis.legend(fontsize=7, ncol=2)
+    figure.tight_layout()
+    figure.savefig(path, dpi=130)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--run", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--checkpoint", help="Weights file in the run; default is the best evaluated one on disk")
+    parser.add_argument("--roles", nargs="+", choices=ROLES, default=list(ROLES))
+    parser.add_argument("--max-seconds", type=float, help="Truncate each span after this much reference time")
+    parser.add_argument("--sample", type=int, help="Evaluate a seeded random subset of this many spans")
+    parser.add_argument("--envs", type=int, default=512)
+    parser.add_argument("--gpus", nargs="+", default=["0"])
+    parser.add_argument("--codec-splits", type=Path, help="Local copy of the run's codec split manifest")
+    parser.add_argument("--eval-panel", type=Path, help="Local copy of the run's evaluation panel")
+    parser.add_argument("--worker", type=int, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.worker is not None:
+        worker(args.out / "plan.json", args.worker, args.out / f"part-{args.worker}.npz")
+        return
+
+    setup = json.loads((args.run / "setup.json").read_bytes())
+    index_path = OUT / "index.json"
+    digest = sha(index_path)
+    if digest != setup["index_sha256"]:
+        raise ValueError("Local reference index differs from the run's")
+    index = json.loads(index_path.read_bytes())
+    config = run_config(setup, args.codec_splits, args.eval_panel)
+    checkpoint, selection = select_checkpoint(args.run, args.checkpoint)
+    roles = source_roles(index, config, digest)
+    spans = plan_spans(index, roles, set(args.roles), args.sample, config.data_seed)
+    args.out.mkdir(parents=True, exist_ok=True)
+    plan = dict(
+        run=str(args.run.resolve()),
+        checkpoint=str(checkpoint.resolve()),
+        checkpoint_sha256=sha(checkpoint),
+        envs=args.envs,
+        shards=len(args.gpus),
+        max_steps=round(args.max_seconds * CONTROL_HZ) if args.max_seconds else None,
+        spans=spans,
+    )
+    atomic_json(args.out / "plan.json", plan)
+    print(f"{len(spans)} spans with {checkpoint.name} ({selection['selection']}) on GPUs {args.gpus}", flush=True)
+    workers = [
+        subprocess.Popen(
+            [sys.executable, "-m", __spec__.name, "--run", str(args.run), "--out", str(args.out), "--worker", str(k)],
+            env=os.environ | {"CUDA_VISIBLE_DEVICES": gpu},
+        )
+        for k, gpu in enumerate(args.gpus)
+    ]
+    if any(process.wait() for process in workers):
+        raise SystemExit("An evaluation worker failed")
+
+    rows, frames, frame_roles, traces = [], [], [], []
+    for k in range(len(args.gpus)):
+        part = np.load(args.out / f"part-{k}.npz")
+        rows += json.loads(part["summaries"].tobytes())
+        frames.append(part["frames"])
+        frame_roles.append(part["roles"])
+        traces += np.split(part["traces"], np.cumsum(part["trace_lengths"])[:-1])
+    frames, frame_roles = np.concatenate(frames), np.concatenate(frame_roles)
+    with (args.out / "spans.csv").open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    summary = summarize(rows, frames, frame_roles, traces)
+    atomic_json(
+        args.out / "summary.json",
+        dict(
+            run=plan["run"],
+            checkpoint=checkpoint.name,
+            checkpoint_sha256=plan["checkpoint_sha256"],
+            **selection,
+            max_seconds=args.max_seconds,
+            metrics=dict(
+                drift_mm="pelvis XY distance from the span's first frame",
+                body_world_mm="mean over 14 links of the world-frame position error",
+                body_local_mm="mean over 14 links of the error in each body's own pelvis frame",
+                joint_rms_deg="RMS over the 29 policy joints",
+                axis_deg="head-camera optical axis angle",
+                wrist_camera_mm="mean of both wrist position errors in each body's own head-camera frame",
+                planar_speed_mps="pelvis horizontal speed",
+            ),
+            roles=summary,
+        ),
+    )
+    plot(summary, args.out / "drift.png")
+    for k in range(len(args.gpus)):
+        (args.out / f"part-{k}.npz").unlink()
+    for role, data in summary.items():
+        frames_summary = data["frames"]
+        print(
+            f"{role:13s} spans {data['spans']:6d}  {data['hours']:6.2f} h  completed {data['completed_ratio']:.1%}  "
+            f"near start {data['near_start_ratio']:.1%}  drift P95 {frames_summary['drift_mm']['p95']:.0f} mm  "
+            f"local body P95 {frames_summary['body_local_mm']['p95']:.1f} mm  "
+            f"joints P50 {frames_summary['joint_rms_deg']['p50']:.2f} deg"
+        )
+
+
+if __name__ == "__main__":
+    main()

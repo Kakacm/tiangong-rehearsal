@@ -17,6 +17,7 @@ class RunConfig:
     preset: str | None = None
     context_dim: int = 16
     pelvis_drift: str = "exp50"
+    reward_profile: str = "v1"
     hand_weight: float = 100.0
     hand_geometry: str = "landmarks"
     fsq: bool = False
@@ -39,11 +40,15 @@ class RunConfig:
     sm_steps: int = 6
     warmup: int = 20
     policy_batch: int = 96
+    lr_decay_start: int = 0
     eval_panel: Path | None = None
     eval_per_vendor: int = 2
     eval_steps: int = 125
     eval_repeats: int = 1
     eval_every: int = 0
+    long_eval_steps: int = 0
+    long_eval_per_vendor: int = 2
+    long_eval_every: int = 2000
     save_every: int = 50
     reward_terms_every: int = 0
     wandb_project: str | None = None
@@ -72,6 +77,17 @@ PRESETS = {
         body_position_weight=1.0,
         fall_penalty=1.0,
         pelvis_drift="pseudo_huber100",
+    ),
+    "body_v2": dict(
+        action_mode="body",
+        fsq=True,
+        full_width=True,
+        body_position_weight=1.0,
+        fall_penalty=1.0,
+        pelvis_drift="exp150",
+        reward_profile="v2",
+        lr_decay_start=10000,
+        long_eval_steps=1500,
     ),
 }
 
@@ -103,7 +119,12 @@ def parse_args(argv=None) -> RunConfig:
     policy.add_argument(
         "--context-dim", type=int, choices=(16, 32), help="Body/camera coordinates per passthrough token slot"
     )
-    policy.add_argument("--pelvis-drift", choices=("exp50", "pseudo_huber100"))
+    policy.add_argument("--pelvis-drift", choices=("exp50", "exp150", "pseudo_huber100"))
+    policy.add_argument(
+        "--reward-profile",
+        choices=("v1", "v2"),
+        help="v2: planar pelvis velocity, planted feet, coarse+fine upper-body terms, 0.5 m drift termination",
+    )
     policy.add_argument("--hand-geometry", choices=("landmarks", "retarget"))
     policy.add_argument("--fsq", action=argparse.BooleanOptionalAction, help="32-level FSQ token, as in SONIC")
     policy.add_argument("--full-width", action=argparse.BooleanOptionalAction)
@@ -133,6 +154,9 @@ def parse_args(argv=None) -> RunConfig:
     learner.add_argument("--sm-steps", type=int)
     learner.add_argument("--warmup", type=int)
     learner.add_argument("--policy-batch", type=int)
+    learner.add_argument(
+        "--lr-decay-start", type=int, help="Cosine-decay the actor rate to 10%% from this iteration; 0 keeps it fixed"
+    )
     evaluation = parser.add_argument_group("evaluation and logging")
     evaluation.add_argument("--eval-panel", type=Path, help="Use verified held-out spans from a frozen panel")
     evaluation.add_argument("--eval-per-vendor", type=int)
@@ -141,6 +165,11 @@ def parse_args(argv=None) -> RunConfig:
     evaluation.add_argument(
         "--eval-every", type=int, help="Interval between fresh-process fixed-clip evaluations"
     )
+    evaluation.add_argument(
+        "--long-eval-steps", type=int, help="Steps of the separate long-horizon drift evaluation; 0 disables it"
+    )
+    evaluation.add_argument("--long-eval-per-vendor", type=int)
+    evaluation.add_argument("--long-eval-every", type=int)
     evaluation.add_argument("--save-every", type=int)
     evaluation.add_argument(
         "--reward-terms-every", type=int, help="Interval between per-term physical reward records"
