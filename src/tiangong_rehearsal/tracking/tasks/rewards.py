@@ -15,7 +15,11 @@ def reward_options(config):
     )
 
 
-REWARD_PROFILES = ("v1", "v2")
+REWARD_PROFILES = ("v1", "v2", "v3")
+PROFILE_CEILING = {"v1": 0.0, "v2": 1.0, "v3": 3.0}
+LEGS = {"left_leg": slice(0, 6), "right_leg": slice(6, 12)}
+UPPER = {"waist": (slice(12, 15), 0.2), "left_arm": (slice(15, 22), 0.4), "right_arm": (slice(22, 29), 0.4)}
+CLEARANCE = 0.005  # v3 charges arm-torso proxy distances below this, so resting contact is not free
 DRIFT_LIMIT = 0.5  # v2 ends an episode once the pelvis leaves the reset XY by this far, in metres
 FEET = [3, 6]  # ankle_roll links in the 14 tracked bodies
 
@@ -118,16 +122,41 @@ def _standing_terms(task, now, prev, ref, next_frame, position, joints, origin_x
         "foot_slip": slip,
         "pelvis_xy": drift,
     }
-    if task.reward_profile == "v2":
+    if task.reward_profile != "v1":
         # Coarse halves keep a gradient while the fine halves are still saturated.
-        mean_sq = upper_error.square().mean(-1)
         terms.update(
             wrist_position=0.25 * (-wrist_sq / 0.04**2).exp().sum(-1),
             wrist_position_coarse=0.25 * (-wrist_sq / 0.15**2).exp().sum(-1),
+        )
+    if task.reward_profile == "v2":
+        mean_sq = upper_error.square().mean(-1)
+        terms.update(
             upper_joints=0.5 * (-mean_sq / 0.1**2).exp(),
             upper_joints_coarse=0.5 * (-mean_sq / 0.3**2).exp(),
         )
+    if task.reward_profile == "v3":
+        # Separate groups, so one arm or leg settling cannot hide the other's error in a shared mean.
+        del terms["upper_joints"]
+        target = ref["q"][next_frame]
+        groups = {name: (axes, 0.5) for name, axes in LEGS.items()} | UPPER
+        for name, (axes, weight) in groups.items():
+            mean_sq = (joints[..., axes] - target[..., axes]).square().mean(-1)
+            terms.update(_fine_coarse(name, mean_sq, 0.1, 0.3, weight))
+        tip_sq = (now["tips"] - ref["tips"][next_frame]).square().sum(-1).mean(-1)
+        terms.update(_fine_coarse("fingertips_camera", tip_sq, 0.025, 0.15, 0.5, hands=True))
     return terms
+
+
+def _fine_coarse(name, error_sq, fine, coarse, weight, hands=False):
+    """Split a weight between a Gaussian and a heavy-tailed Cauchy, summed over both hands if requested.
+
+    The Cauchy half still has a gradient at several times its scale, e.g. an arm resting on the torso.
+    """
+    total = (lambda x: x.sum(-1)) if hands else (lambda x: x)
+    return {
+        name: 0.5 * weight * total((-error_sq / fine**2).exp()),
+        f"{name}_coarse": 0.5 * weight * total((1 + error_sq / coarse**2).reciprocal()),
+    }
 
 
 def _planted_terms(now, prev, ref, frame, velocity, rotation):
@@ -189,6 +218,8 @@ def tracking_reward(
         joint_limit=-2 * limit_violation.clamp_min(0).sum(-1),
         self_collision=-0.5 * now["cost"] / 0.03**2,
     )
+    if task.reward_profile == "v3":
+        terms["self_collision"] = -((now["clearance"] - CLEARANCE).clamp_max(0) / 0.01).square()
     if task.body_position_weight:
         terms.update(
             _fixed_world_positions(
@@ -199,7 +230,7 @@ def tracking_reward(
         terms["fingers_camera"] = 0.5 * (-tip_error / 0.025**2).exp().mean((-1, -2))
     if task.action_mode in ("passthrough", "body"):
         terms.update(_standing_terms(task, now, prev, ref, next_frame, position, joints, origin_xy))
-        if task.reward_profile == "v2":
+        if task.reward_profile != "v1":
             terms.update(_planted_terms(now, prev, ref, frame, velocity, rotation))
     elif task.action_mode != "legacy":
         wrist_error = (now["wrist"] - ref["wrist"][next_frame]).square().sum(-1)
@@ -210,7 +241,7 @@ def tracking_reward(
     height, tilt = fall_margins(position, rotation, root, root_rotation)
     fall = (height > FALL_HEIGHT) | (tilt > FALL_TILT)
     alive = torch.sigmoid((FALL_HEIGHT - height) / 0.02) * torch.sigmoid((FALL_TILT - tilt) / 0.04)
-    if task.reward_profile == "v2":
+    if task.reward_profile != "v1":
         drift = ((position[..., :2] - origin_xy).square().sum(-1) + 1e-12).sqrt()
         fall = fall | (drift > DRIFT_LIMIT)
         alive = alive * torch.sigmoid((DRIFT_LIMIT - drift) / 0.02)

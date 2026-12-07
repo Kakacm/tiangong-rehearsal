@@ -6,7 +6,7 @@ import warp as wp
 
 from ..asset import HAND, HEAD
 from .kinematics import CollisionProxy, Kinematics, mesh_points, wrist_points
-from .rewards import REWARD_PROFILES, imagined_actor_reward, reward_ceiling, tracking_reward
+from .rewards import PROFILE_CEILING, REWARD_PROFILES, imagined_actor_reward, reward_ceiling, tracking_reward
 from .state import rot, split, state
 
 
@@ -48,10 +48,12 @@ class TiangongTrackingTask:
             raise ValueError(f"Unknown reward profile {reward_profile}")
         if reward_profile != "v1" and action_mode not in ("passthrough", "body"):
             raise ValueError("Standing reward profiles need a standing command interface")
+        if reward_profile == "v3" and action_mode != "body":
+            raise ValueError("The v3 joint groups cover exactly the 29 body joints")
         self.pelvis_drift = pelvis_drift
         self.reward_profile = reward_profile
-        self.critic_offset = reward_profile == "v2"
-        self.reward_max = reward_ceiling(action_mode) + body_position_weight + (reward_profile == "v2")
+        self.critic_offset = reward_profile != "v1"
+        self.reward_max = reward_ceiling(action_mode) + body_position_weight + PROFILE_CEILING[reward_profile]
         self.env = env
         self.device = env.device
         self.fk = Kinematics(device=self.device)
@@ -179,8 +181,9 @@ class TiangongTrackingTask:
             "c": c,
             "cr": cr,
             "tips": tips,
-            "cost": self.proxy.cost(p, R),
         }
+        geom["clearance"] = self.proxy.distance(p, R)
+        geom["cost"] = geom["clearance"].clamp_max(0).square()
         if self.action_mode != "legacy":
             geom["wrist"] = wrist_points(c, cr, tips, p[..., self.fk.wrists, :], R[..., self.fk.wrists, :, :])
         if self.action_mode in ("passthrough", "body"):

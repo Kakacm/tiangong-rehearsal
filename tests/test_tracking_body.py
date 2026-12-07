@@ -159,6 +159,42 @@ def test_v2_terms_score_still_feet_planar_speed_and_drift(env):
     assert fall_far.item() and alive_far.item() < 0.01 and parts_far["fall_event"].item() == -1.0
 
 
+def test_v3_scores_each_limb_fingertips_and_arm_torso_clearance(env):
+    task = Task(env, "body", body_position_weight=1.0, fall_penalty=1.0, pelvis_drift="exp150", reward_profile="v3")
+    assert task.reward_max == 13.0 and task.critic_offset
+    with pytest.raises(ValueError, match="29 body joints"):
+        Task(env, "passthrough", reward_profile="v3")
+    s, g = standing_pose(task)
+    arr = {k: v.repeat(2, *([1] * (v.ndim - 1))) for k, v in g.items()}
+    arr.update(root_p=s[:, :3].repeat(2, 1), root_R=torch.eye(3).repeat(2, 1, 1), q=split(s).joint_pos.repeat(2, 1))
+    bank = SimpleNamespace(arr=arr)
+    a = torch.zeros(1, 29)
+
+    def score(now=g):
+        return task.reward(s, now, g, bank, torch.tensor([0]), a, a, True, torch.zeros(1, 2))[-1]
+
+    parts = score()
+    assert "upper_joints" not in parts
+    positive = sum(v.item() for v in parts.values() if v.item() > 0) / DT
+    assert positive == pytest.approx(task.reward_max, abs=1e-4)
+    arr["q"][1, 22:29] += 0.1  # right arm only
+    parts = score()
+    assert parts["right_arm"].item() / DT == pytest.approx(0.2 * math.exp(-1), rel=1e-5)
+    assert parts["left_arm"].item() / DT == pytest.approx(0.2) and parts["right_leg"].item() / DT == pytest.approx(0.25)
+    arr["q"][1, 22:29] -= 0.1
+    arr["q"][1, 6:12] += 0.3  # right leg only
+    parts = score()
+    assert parts["right_leg_coarse"].item() / DT == pytest.approx(0.125, rel=1e-5)
+    assert parts["left_leg_coarse"].item() / DT == pytest.approx(0.25)
+    arr["q"][1, 6:12] -= 0.3
+    arr["tips"] = arr["tips"].clone()
+    arr["tips"][1, 1] += torch.tensor([0.15, 0.0, 0.0])  # right hand, both fingertips 150 mm off
+    assert score()["fingertips_camera_coarse"].item() / DT == pytest.approx(0.375, rel=1e-5)
+    resting = dict(g, clearance=torch.tensor([-0.003]))
+    assert score(resting)["self_collision"].item() / DT == pytest.approx(-0.64, rel=1e-5)
+    assert score(dict(g, clearance=torch.tensor([0.02])))["self_collision"].item() == 0
+
+
 def test_critic_sees_clamped_reset_offset_in_heading_frame():
     facing_y = rot.so3_exp(torch.tensor([[0.0, 0.0, math.pi / 2]]))
     s = state(torch.zeros(1, 3), facing_y, torch.zeros(1, 3), torch.zeros(1, 3), torch.zeros(1, 43), torch.zeros(1, 43))
@@ -178,3 +214,7 @@ def test_body_v2_preset_and_actor_rate_schedule():
     assert runner._lr_factor(20000) == pytest.approx(0.1)
     runner.config = parse_args(["--method", "sm", "--out", "run", "--preset", "body_v1"])
     assert runner._lr_factor(29999) == 1.0
+    v3 = parse_args(["--method", "sm", "--out", "run", "--preset", "body_v3"])
+    assert v3.reward_profile == "v3" and vars(v3) | {"reward_profile": "v2", "preset": "body_v2"} == vars(args) | {
+        "iterations": v3.iterations
+    }

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Launch the 8-GPU SuperMimic body-only SONIC run: 29 policy joints, neck and Revo2 follow the reference.
-# Usage: [PRESET=body_v2] [ITERATIONS=20000] start_body.sh [RESUME_RECEIPT]
+# Usage: [PRESET=body_v3] [ITERATIONS=20000] start_body.sh [RESUME_RECEIPT]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 data=${TIANGONG_DATA:-data}
 run=$data/tracking/body
-preset=${PRESET:-body_v2}
+preset=${PRESET:-body_v3}
 iterations=${ITERATIONS:-20000}
 out="$run/h20-${preset//_/-}"
 receipt=${1:-}

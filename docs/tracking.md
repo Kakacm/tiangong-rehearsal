@@ -33,6 +33,14 @@
 
 [奖励](../src/tiangong_rehearsal/tracking/tasks/rewards.py) · [起点偏移](../src/tiangong_rehearsal/tracking/tasks/state.py) · [运行器](../src/tiangong_rehearsal/tracking/runners/training.py)
 
+`--preset body_v3` 在 `body_v2` 上只改奖励。`body_v2` 的策略把右手压在骨盆和腰上作支撑：右前臂与躯干接触帧达 99.7%，右腿外展外旋约 35°。这种姿态在 `body_v2` 下几乎不扣分：自碰代理只穿透 2–5 mm，每秒约扣 0.005；17 轴上半身误差取平均，左臂跟好后右臂误差被稀释；腿部也没有关节项。改动如下：
+- **分组关节项**：左腿、右腿各 0.5，腰 0.2，左臂、右臂各 0.4，替换原上半身合并项。参考腿部是固定对称站姿。
+- **指尖**：相机系拇指尖、食指尖，每只手 0.5，按手分开计分。
+- **粗、细两半**：细的一半为高斯（关节 0.1 rad，指尖 25 mm）。粗的一半改用 Cauchy（关节 0.3 rad，指尖 150 mm），在右臂贴身这类大误差下仍有梯度。
+- **自碰**：臂手与躯干代理距离低于 5 mm 即按 `((d − 5 mm)/10 mm)²` 扣分，贴身姿态每秒约扣 0.6。
+
+按 `body_v2` 第 18,000 轮的四段回放复算，新增各项在实际姿态上每秒合计 −0.06 到 0.64，在参考姿态上约 3.0。
+
 SuperMimic 先将物理转移写入回放，再用连续 8 个状态拟合 7 次转移。策略从回放的起点展开 32 步，每一步都从预测状态构造朝向特征和本体历史。当前控制步的 4 个延时子步目标进入动力学。演员目标用存活概率和 critic 的末态值，critic 用有参考支持的时间步拟合 GAE 目标。PPO 每轮采集 24 步，调用 SONIC 发布版的回报、损失和 KL 调度。[动力学学习](../src/tiangong_rehearsal/tracking/learners/world_model.py) · [策略学习](../src/tiangong_rehearsal/tracking/learners/policy.py) · [PPO](../src/tiangong_rehearsal/tracking/learners/ppo.py)
 
 ## 校准、回放与运维入口
@@ -59,7 +67,7 @@ H20Z 开发启动脚本载入确认过的连续手角权重和预设，在训练
 
 ## 入口与检查点
 
-新一轮训练用 `python -m tiangong_rehearsal.tracking.train --preset body_v2 --method sm` 或 `--method ppo`（手部直通的旧方案用 `--preset passthrough_v1`），用 `--out` 指定输出目录，保存权重的固定片段回放用 `python -m tiangong_rehearsal.tracking.evaluate43`。`--warm-start` 恢复策略、critic 和动力学权重，迭代数按累计轮次计算，优化器和经验回放重新建立。[检查点读写](../src/tiangong_rehearsal/tracking/runners/checkpoints.py)
+新一轮训练用 `python -m tiangong_rehearsal.tracking.train --preset body_v3 --method sm` 或 `--method ppo`（手部直通的旧方案用 `--preset passthrough_v1`），用 `--out` 指定输出目录，保存权重的固定片段回放用 `python -m tiangong_rehearsal.tracking.evaluate43`。`--warm-start` 恢复策略、critic 和动力学权重，迭代数按累计轮次计算，优化器和经验回放重新建立。[检查点读写](../src/tiangong_rehearsal/tracking/runners/checkpoints.py)
 
 `setup.json` 中的 `code_sha256` 与服务器传输清单都递归覆盖训练子包。历史实验的结果和启动参数位于数据目录（`TIANGONG_DATA`）下的 `tracking/` 各运行目录。
 

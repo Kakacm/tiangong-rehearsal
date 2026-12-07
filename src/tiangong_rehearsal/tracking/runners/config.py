@@ -90,6 +90,7 @@ PRESETS = {
         long_eval_steps=1500,
     ),
 }
+PRESETS["body_v3"] = PRESETS["body_v2"] | dict(reward_profile="v3")
 
 
 def parse_args(argv=None) -> RunConfig:
@@ -122,8 +123,9 @@ def parse_args(argv=None) -> RunConfig:
     policy.add_argument("--pelvis-drift", choices=("exp50", "exp150", "pseudo_huber100"))
     policy.add_argument(
         "--reward-profile",
-        choices=("v1", "v2"),
-        help="v2: planar pelvis velocity, planted feet, coarse+fine upper-body terms, 0.5 m drift termination",
+        choices=("v1", "v2", "v3"),
+        help="v2: planar pelvis velocity, planted feet, coarse+fine upper-body terms, 0.5 m drift termination. "
+        "v3: v2 with per-leg, per-arm and waist joint terms, per-hand camera fingertips, 5 mm arm-torso clearance",
     )
     policy.add_argument("--hand-geometry", choices=("landmarks", "retarget"))
     policy.add_argument("--fsq", action=argparse.BooleanOptionalAction, help="32-level FSQ token, as in SONIC")
