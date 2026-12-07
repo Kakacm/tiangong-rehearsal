@@ -24,6 +24,7 @@ from ..env import TrackingEnv, physics_config
 from ..learners.policy import ActorCriticPolicyLearner
 from ..learners.replay_buffer import ReplayBuffer
 from ..learners.world_model import WorldModelLearner
+from ..mdp.curriculum import Curriculum
 from ..models.dynamics import Dynamics
 from ..models.sonic import policy_from_config
 from ..reference import OUT as REFERENCE_DIR
@@ -78,6 +79,7 @@ class TrackingRunner:
         self.initial_hash = weight_hash(self.policy)
         self.generator = torch.Generator(device=env.device).manual_seed(stream_seed + 11)
         self.start_iteration = source["iteration"] if source else 0
+        self.curriculum = Curriculum(self.task.reward_manager, self.start_iteration)
         self.parent_steps = source["physical_steps"] if source else 0
         self.summary = self._initial_manifest(global_counts, codec_digest, index_digest)
         torch.cuda.reset_peak_memory_stats()
@@ -155,7 +157,7 @@ class TrackingRunner:
         if self.config.algo.method == "ppo":
             from ..learners.ppo import SonicPPO
 
-            self.ppo = SonicPPO(self.policy, ctx_dim, device, self.task.critic_offset)
+            self.ppo = SonicPPO(self.policy, ctx_dim, device, self.task.critic_offset, self.config.task.observations.reset_offset_clamp)
             self.critic = self.ppo.value
             broadcast_parameters(self.critic)
             return
@@ -396,17 +398,20 @@ class TrackingRunner:
                 )
                 terms = {} if log_terms else None
                 start = time.monotonic()
+                curriculum = self.curriculum.apply(iteration)
                 rows = self._collect(terms)
                 start = self._end_phase("physics", start)
                 world_loss, policy_metric = self._update(rows, iteration, phase_iteration, start)
                 free, total = torch.cuda.mem_get_info()
                 self.peak_device_bytes = max(self.peak_device_bytes, total - free)
                 record = self._record(iteration, rows, terms, world_loss, policy_metric)
+                record["curriculum"] = curriculum
                 log.write(json.dumps(record, allow_nan=False) + "\n")
                 self.wandb.train(record, self.phase_seconds)
                 if iteration == 1 or iteration % 10 == 0:
                     print("training", json.dumps(record), flush=True)
                 self._checkpoint_and_evaluate(iteration, phase_iteration)
+        self.curriculum.restore()
         return time.monotonic() - self.train_start
 
     def finish(self, train_time, wall_start):

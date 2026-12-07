@@ -41,12 +41,15 @@
 
 按 `body_v2` 第 18,000 轮的四段回放复算，新增各项在实际姿态上每秒合计 −0.06 到 0.64，在参考姿态上约 3.0。[BodyV3 预设](../src/tiangong_rehearsal/tracking/config/presets.py)
 
+`--preset body_v4` 继承 `BodyV3`。前 8,000 轮将骨盆漂移终止半径从 1.5 m 按余弦降到 0.5 m。外推扰动在第 1,000 至 6,000 轮从零线性升到原幅值，critic 观测的起点偏移截断在 1.5 m。默认奖励权重与 v3 相同，每秒奖励上限固定为 13。固定片段、长回放和全库评测始终采用课程终值。可用 `--set task.curriculum.drift_limit.finish=4000` 改变收紧的时长。每轮实际参数保存在 `training.jsonl` 的 `curriculum` 字段。[课程预设](../src/tiangong_rehearsal/tracking/config/presets.py) · [课程执行](../src/tiangong_rehearsal/tracking/mdp/curriculum.py)
+
 SuperMimic 先将物理转移写入回放，再用连续 8 个状态拟合 7 次转移。策略从回放的起点展开 32 步，每一步都从预测状态构造朝向特征和本体历史。当前控制步的 4 个延时子步目标进入动力学。演员目标用存活概率和 critic 的末态值，critic 用有参考支持的时间步拟合 GAE 目标。PPO 每轮采集 24 步，调用 SONIC 发布版的回报、损失和 KL 调度。[动力学学习](../src/tiangong_rehearsal/tracking/learners/world_model.py) · [策略学习](../src/tiangong_rehearsal/tracking/learners/policy.py) · [PPO](../src/tiangong_rehearsal/tracking/learners/ppo.py)
 
 ## 校准、回放与运维入口
 
 | 用途 | 命令或文件 |
 | --- | --- |
+| 训练身体课程 | `python -m tiangong_rehearsal.tracking.train --preset body_v4 --method sm --out runs/tracking/v4` |
 | 构建参考缓存、拟合并确认手角 | `python -m tiangong_rehearsal.tracking.calibration.data`、`python -m tiangong_rehearsal.tracking.calibration.hands --help` |
 | 训练前软硬件检查、生成服务器传输清单 | `bash scripts/server_check.sh --help`、`python -m tiangong_rehearsal.tracking.tools.prepare_server --help` |
 | 导出物理轨迹、回看整机和手形、画回报曲线 | `python -m tiangong_rehearsal.tracking.capture43`、`python -m tiangong_rehearsal.tracking.visualization.policy`、`python -m tiangong_rehearsal.tracking.visualization.hands`、`python -m tiangong_rehearsal.tracking.visualization.rewards` |

@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field, fields
 from math import isfinite
 
+from .curriculum import CurriculumCfg
 from .terms import ObservationCfg, RewTerm, TerminationCfg
 
 
@@ -24,8 +25,10 @@ class TaskCfg:
     terminations: TerminationCfg = field(default_factory=TerminationCfg)
     observations: ObservationCfg = field(default_factory=ObservationCfg)
     fall_penalty: float = 0.0
+    curriculum: CurriculumCfg = field(default_factory=CurriculumCfg)
 
     def __post_init__(self):
+        self.curriculum.validate(self.rewards, self.terminations)
         if not isfinite(self.fall_penalty) or self.fall_penalty < 0:
             raise ValueError("Fall penalty must be finite and nonnegative")
         if "fall_event" in self.rewards:

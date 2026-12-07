@@ -6,6 +6,7 @@ from dataclasses import asdict, fields
 from pathlib import Path
 
 from ..mdp import rewards as r
+from .curriculum import CurriculumCfg
 from .presets import DRIFT_FORMS, TASKS, BodyV2, BodyV3, PassthroughV2, fixed_positions
 from .run import GROUPS, RunConfig
 from .task import ActionCfg, TaskCfg
@@ -94,6 +95,7 @@ def resolved_task(data, preset):
         rewards[name] = RewTerm(**(term | {"func": FUNCTIONS[fn]}))
     cls = TASKS.get(preset, TaskCfg)
     return cls(**(data | dict(action=ActionCfg(**data["action"]), rewards=rewards,
+                              curriculum=CurriculumCfg.from_dict(data.get("curriculum", {})),
                               terminations=TerminationCfg(**data["terminations"]),
                               observations=ObservationCfg(**data["observations"]))))
 

@@ -62,7 +62,7 @@ class PhysicalCollector:
         joint_target = self.bank.arr["q"][frame + 1] if self.task.needs_reference else None
         command = self.task.command(action, self.domain.offset, joint_target, hand)
         applied, _ = env.step(command)
-        push = self.domain.push()
+        push = self.domain.push(self.task.reward_manager.push_scale)
         successor = self.task.read()
 
         scored = self.task.reward(

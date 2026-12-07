@@ -63,7 +63,7 @@ def test_tracking_parity(name, env):
         close(actor_gradient(task, case["samples"][0][0]), case["actor_gradient"])
 
 
-@pytest.mark.parametrize("name", TASKS)
+@pytest.mark.parametrize("name", [n for n in TASKS if n in CASES])
 def test_preset_matches_flat_setup(name):
     assert TASKS[name]() == legacy_task_cfg(CASES[name]["options"])
 

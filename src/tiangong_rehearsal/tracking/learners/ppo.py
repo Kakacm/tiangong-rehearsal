@@ -16,10 +16,11 @@ from ..tasks.state import critic_observation, split
 class SonicPPO(TRLAuxLossPPOTrainer):
     rollout_steps = 24
 
-    def __init__(self, policy: TokenPolicy, ctx_dim, device, critic_offset=False):
+    def __init__(self, policy: TokenPolicy, ctx_dim, device, critic_offset=False, reset_offset_clamp=0.5):
         # Upstream consumes these settings in _compute_returns, _compute_loss and the KL scheduler.
         self.policy = policy
         self.critic_offset = critic_offset
+        self.reset_offset_clamp = reset_offset_clamp
         self.value = mlp([96 + 43 + 6 + ctx_dim + 2 * critic_offset, 384, 256, 128, 1]).to(device)
         self.log_std = nn.Parameter(
             torch.full((policy.action_dim,), float(torch.tensor(0.05).log()), device=device)
@@ -45,7 +46,7 @@ class SonicPPO(TRLAuxLossPPOTrainer):
         fields = ("hist", "s", "s1", "branch", "a", "mu", "sigma", "done", "f", "context", "r", "origin_xy")
         batch = {key: torch.stack([row[key] for row in rows]) for key in fields}
         origin = batch["origin_xy"] if self.critic_offset else None
-        observations = critic_observation(batch["s"], batch["f"], bank, batch["context"], origin)
+        observations = critic_observation(batch["s"], batch["f"], bank, batch["context"], origin, self.reset_offset_clamp)
         values = self.value(observations)
         tail = self.value(
             critic_observation(
@@ -54,6 +55,7 @@ class SonicPPO(TRLAuxLossPPOTrainer):
                 bank,
                 batch["context"][-1],
                 origin[-1] if origin is not None else None,
+                self.reset_offset_clamp,
             )
         )
         returns, advantages = self._compute_returns(

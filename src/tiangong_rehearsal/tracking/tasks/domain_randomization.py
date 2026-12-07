@@ -4,6 +4,14 @@ import torch
 import warp as wp
 
 
+PUSH_HALF = (0.7, 0.5, 0.2, 0.52, 0.52, 0.78)
+
+
+def draw_push(count, generator, device, scale=1.0):
+    samples = torch.rand((count, 6), generator=generator, device=device) * 2 - 1
+    return samples * samples.new_tensor(PUSH_HALF) * scale
+
+
 class DomainRandomization:
     def __init__(self, env, nominal, seed):
         from newton import ModelFlags
@@ -75,18 +83,17 @@ class DomainRandomization:
         if max(self.audit.values()) > 1e-4:
             raise RuntimeError(f"Unapplied physical randomization {self.audit}")
         self.context = torch.cat((self.offset * 100, self.com * 20, gains - 1, body_mu - 1), dim=-1)
-        self.half = torch.tensor([0.7, 0.5, 0.2, 0.52, 0.52, 0.78], device=dev)
         self.timer = torch.randint(50, 151, (n,), generator=self.g, device=dev)
         self.timer[:nominal] = 1_000_000
         self.push_count = 0
 
-    def push(self):
+    def push(self, scale=1.0):
         e = self.env
         self.timer -= 1
         ids = (self.timer <= 0).nonzero().flatten()
         delta = torch.zeros(e.count, 6, device=e.device)
         if len(ids):
-            delta[ids] = (torch.rand((len(ids), 6), device=e.device, generator=self.g) * 2 - 1) * self.half
+            delta[ids] = draw_push(len(ids), self.g, e.device, scale)
             _, vel = e.coordinates()
             vel[ids, :6] += delta[ids]
             arts = wp.from_torch(torch.arange(e.count, device=e.device, dtype=torch.int32).view(-1, 1))

@@ -68,12 +68,12 @@ def reset_offset(s, origin_xy, limit=0.5):
     return local * (limit / length.clamp_min(limit))
 
 
-def critic_observation(s, frame, bank, context, origin_xy=None):
+def critic_observation(s, frame, bank, context, origin_xy=None, reset_offset_clamp=0.5):
     """Privileged joint errors, target root orientation and optionally the reset offset, for both critics."""
     _, rotation, _, _, joints, _ = split(s)
     reference_rotation = bank.arr["root_R"][frame]
     relative_rotation = (rotation.mT @ reference_rotation)[..., :2].flatten(-2)
     parts = [invariant(s), bank.arr["q"][frame] - joints, relative_rotation, context]
     if origin_xy is not None:
-        parts.append(reset_offset(s, origin_xy))
+        parts.append(reset_offset(s, origin_xy, reset_offset_clamp))
     return torch.cat(parts, -1)

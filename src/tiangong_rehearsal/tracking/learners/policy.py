@@ -7,6 +7,7 @@ from torch import Tensor
 
 from ..distributed import optimizer_step
 from ..models.dynamics import mlp
+from ..tasks.domain_randomization import draw_push
 from ..tasks.state import DT, critic_observation, history_step, proprio, split
 from ...third_party.supermimic import learner_utils
 from .replay_buffer import scheduled_actions
@@ -59,6 +60,10 @@ def _sample_start(replay, batch_size, generator, check_grad, paired):
     return start
 
 
+def imagined_push(timer, step, generator, scale):
+    return draw_push(len(timer), generator, timer.device, scale) * (timer == step + 1).unsqueeze(-1)
+
+
 class ActorCriticPolicyLearner:
     def __init__(self, policy, task, dynamics, ctx_dim, lr=2e-4):
         self.policy = policy
@@ -104,10 +109,7 @@ class ActorCriticPolicyLearner:
             reference = bank.arr["q"][frame + 1] if self.task.needs_reference else None
             command = self.task.command(action, start["offset"], reference, hand)
             applied = scheduled_actions(last_command, command, start["delays"])
-            push = (
-                torch.rand((len(current), 6), generator=generator, device=current.device) * 2 - 1
-            ) * current.new_tensor([0.7, 0.5, 0.2, 0.52, 0.52, 0.78])
-            push = push * (start["timer"] == step + 1).unsqueeze(-1)
+            push = imagined_push(start["timer"], step, generator, self.task.reward_manager.push_scale)
             successor = self.dynamics.step(current, applied, start["context"], push)
             history = history_step(history, proprio(successor, action, self.task.neutral))
             states.append(successor)
@@ -209,9 +211,10 @@ class ActorCriticPolicyLearner:
         rollout = self.imagine(start, bank, generator)
         context = start["context"].expand(HORIZON, -1, -1)
         origin = start["origin_xy"].expand(HORIZON, -1, -1) if self.task.critic_offset else None
-        current = critic_observation(rollout.states[:-1].detach(), rollout.frames, bank, context, origin)
+        clamp = self.task.cfg.observations.reset_offset_clamp
+        current = critic_observation(rollout.states[:-1].detach(), rollout.frames, bank, context, origin, clamp)
         tail = critic_observation(
-            rollout.states[-1], rollout.frames[-1] + 1, bank, context[-1], origin[-1] if origin is not None else None
+            rollout.states[-1], rollout.frames[-1] + 1, bank, context[-1], origin[-1] if origin is not None else None, clamp
         )
         max_return = self.task.reward_max * DT / (1 - GAMMA)
         bootstrap = self.critic(tail).squeeze(-1).clamp(max=max_return)
