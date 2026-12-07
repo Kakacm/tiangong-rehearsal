@@ -34,7 +34,7 @@ def evaluate(task, bank, policy, seed, horizon, record=False, trace=False, quali
     duration = torch.zeros(env.count, device=env.device)
     returns = torch.zeros(env.count, device=env.device)
     initial_xy = current[:, :2].clone()
-    metrics = EvaluationMetrics(bank, initial_xy, quality, policy.encoders)
+    metrics = EvaluationMetrics(bank, initial_xy, quality, policy.encoders, task.cfg.terminations)
     if record:
         tape = {"states": [current[paired].clone()], "applied": [], "alive": []}
 

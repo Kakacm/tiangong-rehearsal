@@ -57,3 +57,51 @@ def test_local_archived_setups():
     for path in paths:
         name = path.relative_to(root).parts[0].removesuffix("_eval")
         assert load_run_config(path).task == TASKS[name]()
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_schema_round_trip_keeps_resolved_task(tmp_path, name):
+    import json
+
+    from tiangong_rehearsal.tracking.config.load import run_config_dict
+
+    options = CASES[name]["options"] | dict(method="ppo", out=str(tmp_path), codec_splits="splits.json")
+    cfg = load_run_config({"config": options})
+    data = run_config_dict(cfg)
+    assert set(data) == {"schema", "task_preset", "task", "algo", "data", "eval", "log"} and data["schema"] == 2
+    assert data["task"]["rewards"]["body_position"]["func"] == "mdp.rewards.body_position"
+    path = tmp_path / "setup.json"
+    path.write_text(json.dumps({"config": data}))
+    loaded = load_run_config(path)
+    assert loaded == cfg and loaded.data.codec_splits == Path("splits.json")
+    assert list(loaded.task.rewards) == list(cfg.task.rewards)
+
+
+def test_nested_cli_overrides_and_reward_aliases():
+    from tiangong_rehearsal.tracking.config.load import run_config_dict
+    from tiangong_rehearsal.tracking.mdp.manager import RewardManager
+    from tiangong_rehearsal.tracking.runners.config import parse_args
+
+    flags = ["--preset", "body_v3", "--method", "sm", "--out", "/tmp/run"]
+    cfg = parse_args(flags + ["--fall-penalty", "2", "--set", "task.rewards.right_arm.weight=0.6",
+                              "--set", "task.terminations.drift_limit=1.0", "--set", "algo.full_width=false"])
+    assert cfg.task.fall_penalty == 2 and not cfg.algo.full_width
+    assert cfg.task.terminations.drift_limit == 1.0 and cfg.task.observations.critic_reset_offset
+    assert RewardManager(cfg.task).reward_max == pytest.approx(13.4)
+    assert load_run_config(run_config_dict(cfg)) == cfg
+    default = parse_args(flags)
+    assert default.task.rewards["right_arm"].weight == 0.2 and default.algo.full_width
+    changed = parse_args(flags + ["--reward-profile", "v2", "--body-position-weight", "0", "--pelvis-drift", "exp50"])
+    assert "upper_joints_coarse" in changed.task.rewards and "stance_body_position" not in changed.task.rewards
+    assert changed.task.rewards["pelvis_xy"].params == dict(form="exp", scale=0.05)
+    assert load_run_config(run_config_dict(changed)) == changed
+
+
+@pytest.mark.parametrize("assignment", ["task.terminations.unknown=1", "task.rewards.missing.weight=2",
+                                        "algo.full_width=not-json", "task.fall_penalty=NaN",
+                                        'task.rewards.right_arm.func="os.system"'])
+def test_invalid_config_overrides(assignment):
+    from tiangong_rehearsal.tracking.runners.config import parse_args
+
+    with pytest.raises(SystemExit):
+        parse_args(["--method", "sm", "--out", "x", "--preset", "body_v3", "--set", assignment])

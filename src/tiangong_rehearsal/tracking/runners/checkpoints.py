@@ -42,20 +42,22 @@ def warm_start(path, expected_sha):
 
 
 def load_warm_start(config, index_digest):
-    if config.warm_start is None:
-        if config.warm_start_sha256:
+    if config.algo.warm_start is None:
+        if config.algo.warm_start_sha256:
             raise ValueError("--warm-start-sha256 needs a checkpoint")
         return None, {}, None
-    if config.method != "sm" or config.codec:
+    if config.algo.method != "sm" or config.algo.codec:
         raise ValueError("SuperMimic warm-start loads the codec inside the policy")
-    weights, parent, receipt = warm_start(config.warm_start, config.warm_start_sha256)
-    if receipt["iteration"] >= config.iterations:
+    weights, parent, receipt = warm_start(config.algo.warm_start, config.algo.warm_start_sha256)
+    if receipt["iteration"] >= config.algo.iterations:
         raise ValueError("--iterations is the cumulative budget and must exceed the saved iteration")
     saved = load_run_config(parent)
-    for key in ("action_mode", "fsq", "full_width", "wm_width", "hand_geometry"):
-        if getattr(saved, key) != getattr(config, key):
+    if saved.task.action.mode != config.task.action.mode:
+        raise ValueError("Warm-start model configuration differs for action_mode")
+    for key in ("fsq", "full_width", "wm_width", "hand_geometry"):
+        if getattr(saved.algo, key) != getattr(config.algo, key):
             raise ValueError(f"Warm-start model configuration differs for {key}")
-    if config.action_mode == "passthrough" and saved.context_dim != config.context_dim:
+    if config.task.action.mode == "passthrough" and saved.algo.context_dim != config.algo.context_dim:
         raise ValueError("Warm-start context_dim differs; a full controller must use its saved token layout")
     if parent["index_sha256"] != index_digest:
         raise ValueError("Warm-start reference index differs")

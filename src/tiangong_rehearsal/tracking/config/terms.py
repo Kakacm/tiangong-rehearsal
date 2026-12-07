@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from math import isfinite
 
 from torch import Tensor
 
@@ -10,6 +11,10 @@ class RewTerm:
     weight: float
     params: dict = field(default_factory=dict)
     positive: bool = True
+
+    def __post_init__(self):
+        if not isfinite(self.weight) or self.weight < 0:
+            raise ValueError("Reward weights must be finite and nonnegative")
 
 
 @dataclass

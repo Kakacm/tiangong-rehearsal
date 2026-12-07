@@ -1,11 +1,13 @@
 import json
 import math
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from tiangong_rehearsal.tracking.asset import ASSET
+from tiangong_rehearsal.tracking.config.presets import BodyV2, BodyV3
 from tiangong_rehearsal.tracking.models.sonic import BodySonic, policy_from_config
 from tiangong_rehearsal.tracking.runners.config import parse_args
 from tiangong_rehearsal.tracking.runners.training import TrackingRunner
@@ -111,12 +113,13 @@ def test_rewards_skip_fingers_and_neck(env):
 
 def test_body_preset_builds_body_policy():
     args = parse_args(["--method", "sm", "--out", "run", "--preset", "body_v1"])
-    assert (args.action_mode, args.full_width, args.fall_penalty, args.body_position_weight) == ("body", True, 1, 1)
-    assert args.pelvis_drift == "pseudo_huber100" and args.fsq
-    policy = policy_from_config(vars(args) | {"full_width": False})
+    assert (args.task.action.mode, args.algo.full_width, args.task.fall_penalty) == ("body", True, 1)
+    assert sum(args.task.rewards[k].weight for k in ("stance_body_position", "arm_body_position")) == 1
+    assert args.task.rewards["pelvis_xy"].params == dict(form="pseudo_huber", scale=0.10) and args.algo.fsq
+    policy = policy_from_config(replace(args, algo=replace(args.algo, full_width=False)))
     assert isinstance(policy, BodySonic) and policy.quantized
-    assert not parse_args(["--method", "sm", "--out", "run", "--preset", "body_v1", "--no-fsq"]).fsq
-    assert not parse_args(["--method", "sm", "--out", "run", "--preset", "passthrough_v1"]).fsq
+    assert not parse_args(["--method", "sm", "--out", "run", "--preset", "body_v1", "--no-fsq"]).algo.fsq
+    assert not parse_args(["--method", "sm", "--out", "run", "--preset", "passthrough_v1"]).algo.fsq
 
 
 def standing_pose(task, offset=(0.0, 0.0), velocity=(0.0, 0.0, 0.0)):
@@ -206,7 +209,8 @@ def test_critic_sees_clamped_reset_offset_in_heading_frame():
 
 def test_body_v2_preset_and_actor_rate_schedule():
     args = parse_args(["--method", "sm", "--out", "run", "--preset", "body_v2", "--iterations", "20000"])
-    assert (args.reward_profile, args.pelvis_drift, args.lr_decay_start, args.long_eval_steps) == ("v2", "exp150", 10000, 1500)
+    assert isinstance(args.task, BodyV2) and args.task.rewards["pelvis_xy"].params == dict(form="exp", scale=0.15)
+    assert (args.algo.lr_decay_start, args.eval.long_eval_steps) == (10000, 1500)
     runner = object.__new__(TrackingRunner)
     runner.config = args
     assert runner._lr_factor(10000) == 1.0
@@ -215,6 +219,5 @@ def test_body_v2_preset_and_actor_rate_schedule():
     runner.config = parse_args(["--method", "sm", "--out", "run", "--preset", "body_v1"])
     assert runner._lr_factor(29999) == 1.0
     v3 = parse_args(["--method", "sm", "--out", "run", "--preset", "body_v3"])
-    assert v3.reward_profile == "v3" and vars(v3) | {"reward_profile": "v2", "preset": "body_v2"} == vars(args) | {
-        "iterations": v3.iterations
-    }
+    assert isinstance(v3.task, BodyV3) and v3.task != args.task
+    assert replace(v3, task=args.task, task_preset=args.task_preset, algo=replace(v3.algo, iterations=20000)) == args

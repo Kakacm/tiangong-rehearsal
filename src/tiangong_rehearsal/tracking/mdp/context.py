@@ -9,7 +9,7 @@ from torch import Tensor
 from ..tasks.state import rot, split
 
 if TYPE_CHECKING:
-    from ..tasks.tiangong import TiangongTrackingTask
+    from ..tasks.tiangong import TrackingTask
 
 
 def wrist_camera(body_position, body_rotation, camera, camera_rotation):
@@ -29,7 +29,7 @@ class RewardContext:
     action: Tensor
     previous_action: Tensor
     origin_xy: Tensor | None
-    task: "TiangongTrackingTask"
+    task: "TrackingTask"
 
     @cached_property
     def split(self):

@@ -104,14 +104,14 @@ def plot_switch(previous, current, out, window):
         ax.xaxis.set_major_locator(MaxNLocator(5,integer=True))
         ax.xaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
         if directory==current:
-            ax.axvspan(boundary,min(it[-1],boundary+cfg.warmup),color="#778392",alpha=.10,zorder=0)
+            ax.axvspan(boundary,min(it[-1],boundary+cfg.algo.warmup),color="#778392",alpha=.10,zorder=0)
         ax.set_xlim(it[0]-1,it[-1])
     axes[0].set_ylabel("每个物理控制步的平均奖励")
     low=min(ax.get_ylim()[0] for ax in axes)
     high=max(ax.get_ylim()[1] for ax in axes)
     for ax in axes:
         ax.set_ylim(low,high)
-    fig.text(.075,.04,f"{setup['workers']} 卡环境均值。两侧各用本阶段的奖励公式。右侧灰区为接续后的前 {cfg.warmup} 轮，期间采集物理数据并更新动力学。",
+    fig.text(.075,.04,f"{setup['workers']} 卡环境均值。两侧各用本阶段的奖励公式。右侧灰区为接续后的前 {cfg.algo.warmup} 轮，期间采集物理数据并更新动力学。",
              size=9,color="#49616c")
     fig.savefig(out/"reward_switch.png",dpi=160)
     plt.close(fig)
@@ -134,7 +134,7 @@ def render(run, out, window):
     failures = np.array([row["terminal_fraction"] for row in logs[0][:n]])
     imagined = None
     imagined_pool = "equal rank means of valid reference steps"
-    if cfg.method == "sm":
+    if cfg.algo.method == "sm":
         # The collector all-reduces physical metrics. Model rewards are local means
         # across valid imagined reference steps, then averaged across the workers here.
         imagined = np.array([[row["policy"] for row in log[:n]] for log in logs], dtype=float).mean(0)
@@ -143,7 +143,7 @@ def render(run, out, window):
             imagined_pool = "global survival-weighted conditional reward"
     branch_names = tuple(k for k in ("robot", "human") if k in setup["before"])
     sources = [r["source"] for r in setup["heldout"]]
-    horizon = cfg.eval_steps
+    horizon = cfg.eval.eval_steps
     evaluations = {start: setup["repeat_before"]}
     for path in sorted(run.glob("eval-*.json")):
         iteration = int(path.stem.split("-")[-1])

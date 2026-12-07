@@ -1,8 +1,9 @@
 """Ordered tracking terms. Their order also fixes floating-point reward accumulation."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from ..mdp import rewards as r
+from .run import AlgoCfg, EvalCfg, RunConfig
 from .task import ActionCfg, TaskCfg
 from .terms import ObservationCfg, RewTerm, TerminationCfg
 
@@ -113,35 +114,51 @@ def standing_v3():
     return terms | limbs()
 
 
-@dataclass
+@dataclass(eq=False)
 class BodyV1(TaskCfg):
     action: ActionCfg = field(default_factory=lambda: ActionCfg("body"))
     rewards: dict = field(default_factory=lambda: body_common() | standing(29, "pseudo_huber100"))
     fall_penalty: float = 1.0
 
 
-@dataclass
+@dataclass(eq=False)
 class BodyV2(BodyV1):
     rewards: dict = field(default_factory=lambda: body_common() | standing_v2(29) | planted())
     terminations: TerminationCfg = field(default_factory=lambda: TerminationCfg(drift_limit=0.5))
     observations: ObservationCfg = field(default_factory=lambda: ObservationCfg(critic_reset_offset=True))
 
 
-@dataclass
+@dataclass(eq=False)
 class BodyV3(BodyV2):
     rewards: dict = field(default_factory=lambda: body_common() | standing_v3() | planted())
 
 
-@dataclass
+@dataclass(eq=False)
 class PassthroughV1(BodyV1):
     action: ActionCfg = field(default_factory=lambda: ActionCfg("passthrough"))
     rewards: dict = field(default_factory=lambda: body_common() | fingers_camera() | standing(31, "pseudo_huber100"))
 
 
-@dataclass
+@dataclass(eq=False)
 class PassthroughV2(BodyV2):
     action: ActionCfg = field(default_factory=lambda: ActionCfg("passthrough"))
     rewards: dict = field(default_factory=lambda: body_common() | fingers_camera() | standing_v2(31) | planted())
 
 
 TASKS = {"body_v1": BodyV1, "body_v2": BodyV2, "body_v3": BodyV3, "passthrough_v1": PassthroughV1}
+
+_BODY = AlgoCfg(fsq=True, full_width=True)
+_LATE_BODY = (replace(_BODY, lr_decay_start=10000), EvalCfg(long_eval_steps=1500))
+RUN_SETTINGS = {
+    "body_v1": (_BODY, EvalCfg()),
+    "body_v2": _LATE_BODY,
+    "body_v3": _LATE_BODY,
+    "passthrough_v1": (AlgoCfg(full_width=True, hand_geometry="retarget", hand_weight=1000, context_dim=32), EvalCfg()),
+}
+
+
+def run_preset(name):
+    if name is None:
+        return RunConfig(TaskCfg(ActionCfg("midpoint"), common() | hand_terms()))
+    algo, evaluation = RUN_SETTINGS.get(name, (AlgoCfg(), EvalCfg()))
+    return RunConfig(TASKS[name](), name, algo=replace(algo), eval=replace(evaluation))

@@ -8,6 +8,8 @@ import json
 import math
 from pathlib import Path
 
+from ..config.load import run_config_dict
+
 
 def flatten(tree, prefix=""):
     """Finite numeric leaves of nested dicts as ``a/b/c`` keys. Lists such as per-episode rows are skipped."""
@@ -36,20 +38,21 @@ def repeat_mean(trials):
 class WandbLog:
     def __init__(self, config, setup, rank):
         self.run = None
-        if not config.wandb_project or rank != 0:
+        log = getattr(config, "log", config)
+        if not log.wandb_project or rank != 0:
             return
         import wandb
 
         self.run = wandb.init(
-            project=config.wandb_project,
-            entity=config.wandb_entity,
-            group=config.wandb_group,
-            name=config.wandb_name or config.out.name,
-            job_type=config.method,
-            tags=[config.method, *([config.preset] if config.preset else [])],
-            dir=config.out,
+            project=log.wandb_project,
+            entity=log.wandb_entity,
+            group=log.wandb_group,
+            name=log.wandb_name or log.out.name,
+            job_type=config.algo.method,
+            tags=[config.algo.method, *([config.task_preset] if config.task_preset else [])],
+            dir=log.out,
             config=dict(
-                setup["config"],
+                run_config_dict(config),
                 workers=setup["workers"],
                 global_envs=setup["global_envs"],
                 node=setup["node"],

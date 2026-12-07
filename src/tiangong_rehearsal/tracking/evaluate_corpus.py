@@ -75,16 +75,16 @@ def run_config(setup, codec_splits=None, eval_panel=None):
     """The run's configuration with current defaults for fields added after it was trained."""
     cfg = load_run_config(setup)
     if codec_splits is not None:
-        cfg.codec_splits = codec_splits
+        cfg.data.codec_splits = codec_splits
     if eval_panel is not None:
-        cfg.eval_panel = eval_panel
-    if cfg.eval_panel and sha(cfg.eval_panel) != setup.get("eval_panel_sha256"):
+        cfg.eval.eval_panel = eval_panel
+    if cfg.eval.eval_panel and sha(cfg.eval.eval_panel) != setup.get("eval_panel_sha256"):
         raise ValueError("Evaluation panel differs from the one used in training")
     return cfg
 
 
 def source_roles(index, config, digest):
-    training, held, long_held = select_reference_spans(index, config, digest)
+    training, held, long_held = select_reference_spans(index, config.span_selection, digest)
     roles = {}
     for role, spans in (("heldout", held), ("long_heldout", long_held), ("train", training)):
         for record, _ in spans:
@@ -109,7 +109,8 @@ def plan_spans(index, roles, keep, sample, seed):
 @torch.no_grad()
 def rollout(task, bank, policy, delays, max_steps=None):
     """Return per-step metrics (T, spans, M), the scored-step mask (T, spans), falls and path lengths."""
-    from .tasks.rewards import FALL_HEIGHT, FALL_TILT, fall_margins, wrist_camera
+    from .mdp.context import wrist_camera
+    from .mdp.terminations import fall_margins
     from .tasks.state import history_step, proprio, split
 
     env, ref = task.env, bank.arr
@@ -177,7 +178,7 @@ def rollout(task, bank, policy, delays, max_steps=None):
         path += torch.where(scored, (position[:, :2] - previous_xy).norm(dim=-1), 0.0)
         previous_xy = position[:, :2].clone()
         height, tilt = fall_margins(position, rotation, ref["root_p"][next_frame], ref["root_R"][next_frame])
-        fall = scored & ((height > FALL_HEIGHT) | (tilt > FALL_TILT))
+        fall = scored & ((height > task.cfg.terminations.height_limit) | (tilt > task.cfg.terminations.tilt_limit))
         fell |= fall
         alive &= ~fall
         history = history_step(history, proprio(current, action, task.neutral))
@@ -236,7 +237,7 @@ def worker(plan_path, shard, part):
     from .models.sonic import policy_from_config
     from .tasks.domain_randomization import DomainRandomization
     from .tasks.reference_bank import ReferenceMotionBank
-    from .tasks.tiangong import TiangongTrackingTask
+    from .tasks.tiangong import TrackingTask
 
     plan = json.loads(plan_path.read_bytes())
     setup = json.loads((Path(plan["run"]) / "setup.json").read_bytes())
@@ -246,24 +247,24 @@ def worker(plan_path, shard, part):
         raise ValueError("Local reference index differs from the run's")
     records = json.loads(index_path.read_bytes())["records"]
     rows = plan["spans"][shard :: plan["shards"]]
-    torch.manual_seed(cfg.seed)
+    torch.manual_seed(cfg.algo.seed)
     torch.set_num_threads(2)
     torch.set_float32_matmul_precision("high")
     device = "cuda:0"
     sim = physics_config(device)
     summaries, traces, frames, frame_roles = [], [], [], []
     with launch_simulation(sim, {"device": device}):
-        env = TrackingEnv(sim, plan["envs"], seed=cfg.seed)
+        env = TrackingEnv(sim, plan["envs"], seed=cfg.algo.seed)
         if env.meta["xml_sha256"] != setup["asset"]:
             raise ValueError("Physical asset fingerprint mismatch")
-        task = TiangongTrackingTask(env, cfg.task)
-        DomainRandomization(env, env.count, cfg.seed + 13)
+        task = TrackingTask(env, cfg.task)
+        DomainRandomization(env, env.count, cfg.algo.seed + 13)
         policy = policy_from_config(cfg).to(device)
         checkpoint = Path(plan["checkpoint"])
         if sha(checkpoint) != plan["checkpoint_sha256"]:
             raise ValueError("Checkpoint changed after selection")
         policy.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True)["policy"])
-        generator = torch.Generator(device=device).manual_seed(cfg.data_seed + 2 + shard)
+        generator = torch.Generator(device=device).manual_seed(cfg.data.data_seed + 2 + shard)
         for begin in range(0, len(rows), plan["envs"]):
             batch = sorted(rows[begin : begin + plan["envs"]])
             selection = [(records[i], records[i]["spans"][j]) for i, j, _ in batch]
@@ -380,7 +381,7 @@ def main():
     config = run_config(setup, args.codec_splits, args.eval_panel)
     checkpoint, selection = select_checkpoint(args.run, args.checkpoint)
     roles = source_roles(index, config, digest)
-    spans = plan_spans(index, roles, set(args.roles), args.sample, config.data_seed)
+    spans = plan_spans(index, roles, set(args.roles), args.sample, config.data.data_seed)
     args.out.mkdir(parents=True, exist_ok=True)
     plan = dict(
         run=str(args.run.resolve()),

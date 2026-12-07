@@ -6,9 +6,8 @@ import numpy as np
 import torch
 
 from .hand_metrics import visibility_metrics
+from ..config.terms import TerminationCfg
 from ..tasks.rewards import (
-    FALL_HEIGHT,
-    FALL_TILT,
     aligned_body_positions,
     fall_margins,
     wrist_angle_sq,
@@ -38,7 +37,8 @@ def clip_balanced_p95(values):
 
 
 class EvaluationMetrics:
-    def __init__(self, bank, initial_xy, quality=False, encoders=("robot", "human")):
+    def __init__(self, bank, initial_xy, quality=False, encoders=("robot", "human"), terminations=None):
+        self.terminations = terminations if terminations is not None else TerminationCfg()
         self.bank = bank
         self.initial_xy = initial_xy
         self.clips = len(bank.starts)
@@ -58,7 +58,7 @@ class EvaluationMetrics:
         ref = self.bank.arr
         height, tilt = fall_margins(root, rotation, ref["root_p"][frame], ref["root_R"][frame])
         for name, value in dict(
-            terms, height_stop=height > FALL_HEIGHT, tilt_stop=tilt > FALL_TILT, alive=alive
+            terms, height_stop=height > self.terminations.height_limit, tilt_stop=tilt > self.terminations.tilt_limit, alive=alive
         ).items():
             self.terms[name].append(value[: self.lanes].clone())
 

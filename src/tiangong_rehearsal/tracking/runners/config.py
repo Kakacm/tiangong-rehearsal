@@ -1,103 +1,39 @@
-"""Configuration for both training methods. Field names are also the saved setup.json schema."""
+"""Command-line flags shared by SuperMimic and PPO."""
 
 import argparse
-from dataclasses import dataclass
+import json
+from dataclasses import fields
 from pathlib import Path
-from typing import Literal
 
-from ..config.load import legacy_task_cfg
-
-
-@dataclass
-class RunConfig:
-    method: Literal["sm", "ppo"]
-    out: Path
-    envs: int = 128
-    iterations: int = 200
-    seed: int = 43
-    action_mode: str = "midpoint"
-    preset: str | None = None
-    context_dim: int = 16
-    pelvis_drift: str = "exp50"
-    reward_profile: str = "v1"
-    hand_weight: float = 100.0
-    hand_geometry: str = "landmarks"
-    fsq: bool = False
-    full_width: bool = False
-    body_position_weight: float = 0.0
-    fall_penalty: float = 0.0
-    codec: Path | None = None
-    codec_splits: Path | None = None
-    warm_start: Path | None = None
-    warm_start_sha256: str | None = None
-    data_seed: int = 1627
-    train_per_vendor: int = 8
-    all_train: bool = False
-    development: bool = False
-    dev_group: int = 1
-    wm_width: int = 384
-    buffer_steps: int = 384
-    wm_updates: int = 5
-    wm_batch: int = 192
-    sm_steps: int = 6
-    warmup: int = 20
-    policy_batch: int = 96
-    lr_decay_start: int = 0
-    eval_panel: Path | None = None
-    eval_per_vendor: int = 2
-    eval_steps: int = 125
-    eval_repeats: int = 1
-    eval_every: int = 0
-    long_eval_steps: int = 0
-    long_eval_per_vendor: int = 2
-    long_eval_every: int = 2000
-    save_every: int = 50
-    reward_terms_every: int = 0
-    wandb_project: str | None = None
-    wandb_entity: str | None = None
-    wandb_group: str | None = None
-    wandb_name: str | None = None
-
-
-    @property
-    def task(self):
-        return legacy_task_cfg(vars(self))
-
+from ..config.load import cli_task, load_run_config, run_config_dict
+from ..config.presets import TASKS, run_preset
+from ..config.run import GROUPS, RunConfig
 
 PANEL_REPEATS = 16
 
-PRESETS = {
-    "passthrough_v1": dict(
-        action_mode="passthrough",
-        full_width=True,
-        hand_geometry="retarget",
-        hand_weight=1000.0,
-        body_position_weight=1.0,
-        fall_penalty=1.0,
-        context_dim=32,
-        pelvis_drift="pseudo_huber100",
-    ),
-    "body_v1": dict(
-        action_mode="body",
-        fsq=True,
-        full_width=True,
-        body_position_weight=1.0,
-        fall_penalty=1.0,
-        pelvis_drift="pseudo_huber100",
-    ),
-    "body_v2": dict(
-        action_mode="body",
-        fsq=True,
-        full_width=True,
-        body_position_weight=1.0,
-        fall_penalty=1.0,
-        pelvis_drift="exp150",
-        reward_profile="v2",
-        lr_decay_start=10000,
-        long_eval_steps=1500,
-    ),
-}
-PRESETS["body_v3"] = PRESETS["body_v2"] | dict(reward_profile="v3")
+
+def invalid_number(value):
+    raise ValueError(f"Invalid JSON number {value}")
+
+
+def overrides(cfg, assignments):
+    data = run_config_dict(cfg)
+    for assignment in assignments:
+        path, sep, raw = assignment.partition("=")
+        if not sep:
+            raise ValueError(f"Expected --set key=value, got {assignment}")
+        keys = path.split(".")
+        current = data
+        if keys[0] not in (*GROUPS, "task"):
+            raise ValueError(f"Unknown config key {path}")
+        for key in keys[:-1]:
+            if not isinstance(current, dict) or key not in current:
+                raise ValueError(f"Unknown config key {path}")
+            current = current[key]
+        if not isinstance(current, dict) or keys[-1] not in current:
+            raise ValueError(f"Unknown config key {path}")
+        current[keys[-1]] = json.loads(raw, parse_constant=invalid_number)
+    return load_run_config(data)
 
 
 def parse_args(argv=None) -> RunConfig:
@@ -107,11 +43,12 @@ def parse_args(argv=None) -> RunConfig:
     run = parser.add_argument_group("run")
     run.add_argument("--method", choices=("sm", "ppo"), required=True)
     run.add_argument("--out", type=Path, required=True)
+    run.add_argument("--set", action="append", metavar="KEY=JSON", help="Override a resolved config field (repeatable)")
     run.add_argument("--envs", type=int)
     run.add_argument("--iterations", type=int)
     run.add_argument("--seed", type=int)
     run.add_argument(
-        "--preset", choices=PRESETS, help="Starting configuration; explicit CLI options override it"
+        "--preset", choices=TASKS, help="Starting configuration; explicit CLI options override it"
     )
     run.add_argument(
         "--warm-start", type=Path, help="Restore SuperMimic weights. Iterations count from the original run."
@@ -190,4 +127,13 @@ def parse_args(argv=None) -> RunConfig:
     options = vars(parser.parse_args(argv))
     if "eval_panel" in options:
         options.setdefault("eval_repeats", PANEL_REPEATS)
-    return RunConfig(**(PRESETS.get(options.get("preset"), {}) | options))
+    cfg = run_preset(options.get("preset"))
+    try:
+        cfg.task = cli_task(cfg.task, options)
+        for name, group in GROUPS.items():
+            for f in fields(group):
+                if f.name in options:
+                    setattr(getattr(cfg, name), f.name, options[f.name])
+        return overrides(cfg, options["set"]) if "set" in options else cfg
+    except (TypeError, ValueError) as error:
+        parser.error(str(error))

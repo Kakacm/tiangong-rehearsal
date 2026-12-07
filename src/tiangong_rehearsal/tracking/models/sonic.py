@@ -247,5 +247,5 @@ def policy_from_config(config):
     """Resolve saved and current run settings through the same checkpoint-compatible factory."""
     cfg = load_run_config(config)
     return build_policy(
-        cfg.task.action.mode, cfg.fsq, not cfg.full_width, cfg.hand_weight, cfg.hand_geometry, cfg.context_dim
+        cfg.task.action.mode, cfg.algo.fsq, not cfg.algo.full_width, cfg.algo.hand_weight, cfg.algo.hand_geometry, cfg.algo.context_dim
     )

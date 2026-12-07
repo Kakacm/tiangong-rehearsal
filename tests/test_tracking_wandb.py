@@ -21,7 +21,7 @@ def test_repeat_mean_averages_shared_scalars():
 
 def test_wandb_is_opt_in_and_rank_zero_only(tmp_path):
     off = parse_args(["--method", "sm", "--out", str(tmp_path)])
-    assert off.wandb_project is None and WandbLog(off, {}, 0).run is None
+    assert off.log.wandb_project is None and WandbLog(off, {}, 0).run is None
     on = parse_args(["--method", "sm", "--out", str(tmp_path), "--wandb-project", "p"])
     assert WandbLog(on, {}, 1).run is None
 
@@ -36,6 +36,8 @@ def test_offline_run_receives_training_evaluation_and_summary(tmp_path, monkeypa
                  asset="a", index_sha256="i", before=scores)
     log = WandbLog(config, setup, 0)
     run, logged, summary = log.run, {}, {}
+    assert run.config["schema"] == 2
+    assert run.config["task"]["rewards"]["body_position"]["func"] == "mdp.rewards.body_position"
     real_log, real_finish = run.log, run.finish
     monkeypatch.setattr(run, "log", lambda data, step: (logged.update(data), real_log(data, step=step)))
     monkeypatch.setattr(run, "finish", lambda: None)

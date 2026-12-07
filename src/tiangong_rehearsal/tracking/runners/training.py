@@ -8,7 +8,6 @@ import shutil
 import subprocess
 import sys
 import time
-from pathlib import Path
 
 import numpy as np
 import torch
@@ -32,11 +31,11 @@ from ..reference import atomic_json
 from ..sources import PACKAGE, package_sources
 from ..tasks.domain_randomization import DomainRandomization
 from ..tasks.reference_bank import ReferenceMotionBank, select_reference_spans
-from ..config.load import load_run_config
-from ..tasks.tiangong import TiangongTrackingTask
+from ..config.load import load_run_config, run_config_dict
+from ..tasks.tiangong import TrackingTask
 from .checkpoints import load_warm_start, save_checkpoint, verify_restored
 from .collection import PhysicalCollector
-from .config import RunConfig
+from ..config.run import RunConfig
 from .evaluation import evaluate
 from .wandb_log import WandbLog
 
@@ -49,7 +48,7 @@ class TrackingRunner:
         self.rank = rank
         self.workers = workers
         self.out = output
-        self.task = TiangongTrackingTask(env, config.task)
+        self.task = TrackingTask(env, config.task)
         weights, parent, source = warm_start
         training, held, long_held = spans
         self.long_heldout = [
@@ -94,17 +93,14 @@ class TrackingRunner:
         initial_path = self.out / "initial.pt"
         torch.save(self.policy.state_dict(), initial_path)
         return {
-            "config": {
-                key: str(value) if isinstance(value, Path) else value
-                for key, value in vars(self.config).items()
-            },
+            "config": run_config_dict(self.config),
             "node": platform.node(),
             "gpu": torch.cuda.get_device_name(),
             "gpu_visibility": os.environ.get("CUDA_VISIBLE_DEVICES"),
             "global_training": global_counts,
             "rank": self.rank,
             "workers": self.workers,
-            "global_envs": self.config.envs * self.workers,
+            "global_envs": self.config.algo.envs * self.workers,
             "policy_initial_hash": self.initial_hash,
             "reference_partition": "source-disjoint return bins within vendor",
             "torch": torch.__version__,
@@ -114,7 +110,7 @@ class TrackingRunner:
             },
             "init_sha256": sha(initial_path),
             "index_sha256": index_digest,
-            "eval_panel_sha256": sha(self.config.eval_panel) if self.config.eval_panel else None,
+            "eval_panel_sha256": sha(self.config.eval.eval_panel) if self.config.eval.eval_panel else None,
             "physical_readback": self.domain.audit,
             "codec_sha256": codec_digest,
             "model_features": {
@@ -139,15 +135,15 @@ class TrackingRunner:
                 raise ValueError("Warm-start physical asset differs")
             self.policy.load_state_dict(weights["policy"])
             return parent.get("codec_sha256")
-        if cfg.codec is not None:
-            if cfg.action_mode != "passthrough":
+        if cfg.algo.codec is not None:
+            if cfg.task.action.mode != "passthrough":
                 raise ValueError("Hand codec requires passthrough control")
             from ..calibration.hands import apply_codec
 
-            codec = apply_codec(self.policy, cfg.codec, self.task.device)
-            if cfg.codec_splits and codec["cache_sha256"] != sha(cfg.codec_splits):
+            codec = apply_codec(self.policy, cfg.algo.codec, self.task.device)
+            if cfg.data.codec_splits and codec["cache_sha256"] != sha(cfg.data.codec_splits):
                 raise ValueError("Wrong codec split")
-            return sha(cfg.codec)
+            return sha(cfg.algo.codec)
         return None
 
     def _initialize_learners(self, weights, source):
@@ -156,14 +152,14 @@ class TrackingRunner:
         self.dynamics = None
         self.world_learner = None
         self.ppo = None
-        if self.config.method == "ppo":
+        if self.config.algo.method == "ppo":
             from ..learners.ppo import SonicPPO
 
             self.ppo = SonicPPO(self.policy, ctx_dim, device, self.task.critic_offset)
             self.critic = self.ppo.value
             broadcast_parameters(self.critic)
             return
-        self.dynamics = Dynamics(ctx_dim, width=self.config.wm_width).to(device)
+        self.dynamics = Dynamics(ctx_dim, width=self.config.algo.wm_width).to(device)
         self.actor_learner = ActorCriticPolicyLearner(self.policy, self.task, self.dynamics, ctx_dim)
         self.world_learner = WorldModelLearner(self.dynamics, device)
         self.critic = self.actor_learner.critic
@@ -177,24 +173,24 @@ class TrackingRunner:
             )
             self.summary["warm_start"] = dict(**source, all_tensors_verified=True)
         self.summary["world_before"] = self.world_learner.diagnose(self.tape, self.domain.context)
-        self.replay = ReplayBuffer(self.config.buffer_steps)
+        self.replay = ReplayBuffer(self.config.algo.buffer_steps)
 
     def _evaluate(self, record=False):
         return evaluate(
             self.task,
             self.held,
             self.policy,
-            self.config.data_seed + 2,
-            self.config.eval_steps,
+            self.config.data.data_seed + 2,
+            self.config.eval.eval_steps,
             record=record,
-            quality=self.config.eval_panel is not None,
+            quality=self.config.eval.eval_panel is not None,
         )
 
     def _repeats(self, first):
-        if self.config.eval_panel:
+        if self.config.eval.eval_panel:
             # Timed panel measurements live in eval-*.json, each from independent simulator launches.
             return [first]
-        return [first] + [self._evaluate() for _ in range(1, self.config.eval_repeats)]
+        return [first] + [self._evaluate() for _ in range(1, self.config.eval.eval_repeats)]
 
     @staticmethod
     def _print_evaluation(label, scores):
@@ -209,7 +205,7 @@ class TrackingRunner:
         )
 
     def _collect(self, log_terms):
-        steps = self.ppo.rollout_steps if self.ppo is not None else self.config.sm_steps
+        steps = self.config.algo.ppo_steps if self.ppo is not None else self.config.algo.sm_steps
         log_std = self.ppo.log_std if self.ppo is not None else None
         rows = []
         for _ in range(steps):
@@ -220,7 +216,7 @@ class TrackingRunner:
             if self.dynamics is not None:
                 self.replay.add(transition)
                 self.dynamics.norm_update(transition)
-        self.physical_steps += self.config.envs * steps * self.workers
+        self.physical_steps += self.config.algo.envs * steps * self.workers
         return rows
 
     def _end_phase(self, label, start):
@@ -232,9 +228,9 @@ class TrackingRunner:
     def _lr_factor(self, iteration):
         """Cosine decay from 1 to 0.1 between lr_decay_start and the final iteration."""
         cfg = self.config
-        if not cfg.lr_decay_start or iteration <= cfg.lr_decay_start:
+        if not cfg.algo.lr_decay_start or iteration <= cfg.algo.lr_decay_start:
             return 1.0
-        progress = min(1.0, (iteration - cfg.lr_decay_start) / max(1, cfg.iterations - cfg.lr_decay_start))
+        progress = min(1.0, (iteration - cfg.algo.lr_decay_start) / max(1, cfg.algo.iterations - cfg.algo.lr_decay_start))
         return 0.1 + 0.45 * (1 + math.cos(math.pi * progress))
 
     def _update(self, rows, iteration, phase_iteration, start):
@@ -243,16 +239,16 @@ class TrackingRunner:
         if self.ppo is not None:
             policy_metric = self.ppo.update(rows, self.bank, self.generator)
         elif self.replay.total >= self.world_learner.window_states:
-            for _ in range(cfg.wm_updates):
-                loss = self.world_learner.update(self.replay, cfg.wm_batch, self.generator)
+            for _ in range(cfg.algo.wm_updates):
+                loss = self.world_learner.update(self.replay, cfg.algo.wm_batch, self.generator)
                 self.world_updates += 1
             world_loss = float(loss)
             start = self._end_phase("world_model", start)
-            if phase_iteration > cfg.warmup:
+            if phase_iteration > cfg.algo.warmup:
                 self.actor_lr = self.actor_learner.scale_actor_lr(self._lr_factor(iteration))
-                check = self.gradient_evidence is None and phase_iteration >= cfg.warmup + 8
+                check = self.gradient_evidence is None and phase_iteration >= cfg.algo.warmup + 8
                 policy_metric, evidence = self.actor_learner.update(
-                    self.replay, self.bank, cfg.policy_batch, self.generator, check_grad=check
+                    self.replay, self.bank, cfg.algo.policy_batch, self.generator, check_grad=check
                 )
                 if evidence is not None:
                     self.gradient_evidence = evidence
@@ -283,7 +279,7 @@ class TrackingRunner:
             "policy": policy_metric,
             "elapsed_s": time.monotonic() - self.train_start,
         }
-        if self.dynamics is not None and self.config.lr_decay_start:
+        if self.dynamics is not None and self.config.algo.lr_decay_start:
             record["actor_lr"] = self.actor_lr
         if terms:
             values = torch.stack([torch.stack(series).mean() for series in terms.values()])
@@ -319,7 +315,7 @@ class TrackingRunner:
 
     def _checkpoint_and_evaluate(self, iteration, phase_iteration):
         cfg = self.config
-        first_update = 1 if self.ppo is not None else cfg.warmup + 8
+        first_update = 1 if self.ppo is not None else cfg.algo.warmup + 8
         verify = self.workers > 1 and phase_iteration == first_update
         if verify:
             hashes = gather_values(weight_hash(self.policy))
@@ -336,8 +332,8 @@ class TrackingRunner:
                         "world_size": self.workers,
                     },
                 )
-        evaluate_now = cfg.eval_every and (phase_iteration == first_update or iteration % cfg.eval_every == 0)
-        save_now = cfg.save_every and iteration % cfg.save_every == 0
+        evaluate_now = cfg.eval.eval_every and (phase_iteration == first_update or iteration % cfg.eval.eval_every == 0)
+        save_now = cfg.log.save_every and iteration % cfg.log.save_every == 0
         if self.rank == 0 and (verify or evaluate_now or save_now):
             self._save("checkpoint.pt", iteration)
         if evaluate_now:
@@ -349,14 +345,14 @@ class TrackingRunner:
                 self._replay(
                     snapshot,
                     target,
-                    cfg.eval_steps,
-                    cfg.eval_repeats,
-                    ["--panel", str(cfg.eval_panel), "--quality", "--independent-repeats"] if cfg.eval_panel else [],
+                    cfg.eval.eval_steps,
+                    cfg.eval.eval_repeats,
+                    ["--panel", str(cfg.eval.eval_panel), "--quality", "--independent-repeats"] if cfg.eval.eval_panel else [],
                 )
                 self.wandb.evaluation(iteration, target)
-                if cfg.long_eval_steps and iteration % cfg.long_eval_every == 0:
+                if cfg.eval.long_eval_steps and iteration % cfg.eval.long_eval_every == 0:
                     long_target = self.out / f"long-{iteration:06d}.json"
-                    self._replay(snapshot, long_target, cfg.long_eval_steps, 1, ["--long", "--quality"])
+                    self._replay(snapshot, long_target, cfg.eval.long_eval_steps, 1, ["--long", "--quality"])
                     self.wandb.evaluation(iteration, long_target, prefix="long")
             if self.workers > 1:
                 dist.barrier()
@@ -393,10 +389,10 @@ class TrackingRunner:
         self.gradient_evidence = None
         self.actor_lr = self.actor_learner.lr if self.dynamics is not None else None
         with (self.out / "training.jsonl").open("w", buffering=1) as log:
-            for iteration in range(self.start_iteration + 1, cfg.iterations + 1):
+            for iteration in range(self.start_iteration + 1, cfg.algo.iterations + 1):
                 phase_iteration = iteration - self.start_iteration
-                log_terms = cfg.reward_terms_every and (
-                    phase_iteration == 1 or iteration % cfg.reward_terms_every == 0
+                log_terms = cfg.log.reward_terms_every and (
+                    phase_iteration == 1 or iteration % cfg.log.reward_terms_every == 0
                 )
                 terms = {} if log_terms else None
                 start = time.monotonic()
@@ -435,7 +431,7 @@ class TrackingRunner:
             world_updates=self.world_updates,
             pushes=self.domain.push_count,
         )
-        self._save("final.pt", self.config.iterations, final=True)
+        self._save("final.pt", self.config.algo.iterations, final=True)
         atomic_json(self.out / "result.json", summary)
         self._print_evaluation("after", summary["after"])
         self.wandb.finish(summary)
@@ -452,21 +448,21 @@ def run(args: RunConfig):
     if workers > 1:
         dist.init_process_group("nccl", device_id=torch.device(device))
     try:
-        output = args.out if rank == 0 else args.out / "ranks" / f"rank{rank}"
+        output = args.log.out if rank == 0 else args.log.out / "ranks" / f"rank{rank}"
         output.mkdir(parents=True, exist_ok=True)
         if (output / "result.json").exists() or (output / "training.jsonl").exists():
             raise FileExistsError(f"Select a fresh run directory: {output}")
-        torch.manual_seed(args.seed)
+        torch.manual_seed(args.algo.seed)
         torch.set_num_threads(2)
         torch.set_float32_matmul_precision("high")
-        stream_seed = args.seed + rank * 100003
+        stream_seed = args.algo.seed + rank * 100003
         sim = physics_config(device)
         index_path = REFERENCE_DIR / "index.json"
         index_digest = sha(index_path)
         warm_start = load_warm_start(args, index_digest)
-        spans = select_reference_spans(json.loads(index_path.read_bytes()), args, index_digest)
+        spans = select_reference_spans(json.loads(index_path.read_bytes()), args.span_selection, index_digest)
         with launch_simulation(sim, {"device": device}):
-            env = TrackingEnv(sim, args.envs, seed=stream_seed)
+            env = TrackingEnv(sim, args.algo.envs, seed=stream_seed)
             runner = TrackingRunner(
                 args, env, output, rank, workers, stream_seed, index_digest, spans, warm_start
             )

@@ -23,9 +23,9 @@ from tiangong_rehearsal.tracking.tasks.rewards import standing_costs
 def test_named_preset_and_legacy_codec_shape(tmp_path):
     required = ["--method", "ppo", "--out", str(tmp_path)]
     historical = parse_args(required)
-    assert (historical.action_mode, historical.hand_weight, historical.fall_penalty) == ("midpoint", 100, 0)
+    assert (historical.task.action.mode, historical.algo.hand_weight, historical.task.fall_penalty) == ("midpoint", 100, 0)
     args = parse_args(required + ["--fall-penalty", "2", "--preset", "passthrough_v1"])
-    assert (args.context_dim, args.action_mode, args.hand_weight, args.hand_geometry) == (
+    assert (args.algo.context_dim, args.task.action.mode, args.algo.hand_weight, args.algo.hand_geometry) == (
         32,
         "passthrough",
         1000,
@@ -36,8 +36,8 @@ def test_named_preset_and_legacy_codec_shape(tmp_path):
     assert task.rewards["pelvis_xy"].params == dict(form="pseudo_huber", scale=0.10)
     assert [task.rewards[k].weight for k in ("stance_body_position", "arm_body_position")] == [0.5, 0.5]
     panel_run = parse_args(required + ["--preset", "passthrough_v1", "--eval-panel", "panel.json"])
-    assert panel_run.full_width and panel_run.eval_repeats == PANEL_REPEATS
-    assert not parse_args(required + ["--preset", "passthrough_v1", "--no-full-width"]).full_width
+    assert panel_run.algo.full_width and panel_run.eval.eval_repeats == PANEL_REPEATS
+    assert not parse_args(required + ["--preset", "passthrough_v1", "--no-full-width"]).algo.full_width
     kwargs = dict(
         action_mode="passthrough", full_width=False, fsq=False, hand_weight=1000, hand_geometry="retarget"
     )

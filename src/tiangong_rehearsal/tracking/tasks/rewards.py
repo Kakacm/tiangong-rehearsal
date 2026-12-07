@@ -2,7 +2,7 @@
 
 from ..config.presets import DRIFT_FORMS
 from ..config.terms import TerminationCfg
-from ..mdp.context import RewardContext, wrist_camera as wrist_camera
+from ..mdp.context import wrist_camera as wrist_camera
 from ..mdp.rewards import aligned_body_positions as aligned_body_positions, drift_cost, slip_rate, wrist_angle_sq as wrist_angle_sq
 from ..mdp.terminations import fall_margins as fall_margins
 
@@ -18,8 +18,7 @@ FALL_TILT = TerminationCfg.tilt_limit
 
 
 def tracking_reward(task, next_state, now, prev, bank, frame, action, previous_action, breakdown=False, origin_xy=None):
-    ctx = RewardContext(next_state, now, prev, bank.arr, frame, action, previous_action, origin_xy, task)
-    return task.reward_manager(ctx, breakdown)
+    return task.reward(next_state, now, prev, bank, frame, action, previous_action, breakdown, origin_xy)
 
 
 def imagined_actor_reward(fall_penalty, reward, fall, alive):

@@ -7,9 +7,10 @@ import warp as wp
 from ..config.load import legacy_task_cfg
 from ..config.task import TaskCfg
 from ..mdp.actions import ACTIONS
+from ..mdp.context import RewardContext
 from ..mdp.manager import RewardManager
 from .kinematics import CollisionProxy, Kinematics, mesh_points, wrist_points
-from .rewards import imagined_actor_reward, tracking_reward
+from .rewards import imagined_actor_reward
 from .state import rot, split, state
 
 
@@ -25,7 +26,7 @@ def sole_corners(fk):
     return fk.tensor(corners)
 
 
-class TiangongTrackingTask:
+class TrackingTask:
     """Apply policy commands in Newton and evaluate shared kinematics and rewards in either rollout."""
 
     def __init__(self, env, cfg=None, **options):
@@ -178,10 +179,11 @@ class TiangongTrackingTask:
         return self.geom(*self.fk.forward(p, R, q))
 
     def reward(self, s1, now, prev, bank, f, a, old, breakdown=False, origin_xy=None):
-        return tracking_reward(self, s1, now, prev, bank, f, a, old, breakdown, origin_xy)
+        ctx = RewardContext(s1, now, prev, bank.arr, f, a, old, origin_xy, self)
+        return self.reward_manager(ctx, breakdown)
 
     def imagined_actor_reward(self, reward, fall, alive):
         return imagined_actor_reward(self.fall_penalty, reward, fall, alive)
 
 
-TrackingTask = TiangongTrackingTask
+TiangongTrackingTask = TrackingTask

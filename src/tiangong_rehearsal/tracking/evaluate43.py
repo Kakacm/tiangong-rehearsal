@@ -21,7 +21,7 @@ from .tasks.domain_randomization import DomainRandomization
 from .models.sonic import policy_from_config
 from .tasks.reference_bank import ReferenceMotionBank
 from .config.load import load_run_config
-from .tasks.tiangong import TiangongTrackingTask
+from .tasks.tiangong import TrackingTask
 
 
 def common_support(traces, lanes, encoders=("robot", "human")):
@@ -125,9 +125,9 @@ def replay(
         index_sha256=setup["index_sha256"],
         panel_sha256=sha(panel) if panel else None,
         sources=[r["source"] for r, _ in spans],
-        simulation_envs=envs or cfg.envs,
-        seed=cfg.seed,
-        delay_seed=cfg.data_seed + 2,
+        simulation_envs=envs or cfg.algo.envs,
+        seed=cfg.algo.seed,
+        delay_seed=cfg.data.data_seed + 2,
         independent_processes=independent,
         torch=str(torch.__version__),
     )
@@ -186,19 +186,19 @@ def replay(
 
     from isaaclab.app import launch_simulation
 
-    torch.manual_seed(cfg.seed)
+    torch.manual_seed(cfg.algo.seed)
     torch.set_num_threads(2)
     torch.set_float32_matmul_precision("high")
     device = "cuda:0"
     metadata["gpu"] = torch.cuda.get_device_name(device)
     sim = physics_config(device)
     with launch_simulation(sim, {"device": device}):
-        env = TrackingEnv(sim, metadata["simulation_envs"], seed=cfg.seed)
+        env = TrackingEnv(sim, metadata["simulation_envs"], seed=cfg.algo.seed)
         if env.meta["xml_sha256"] != setup["asset"]:
             raise ValueError("Physical asset fingerprint mismatch")
-        task = TiangongTrackingTask(env, cfg.task)
+        task = TrackingTask(env, cfg.task)
         bank = ReferenceMotionBank(spans, task.fk, device, task.action_mode, task.reward_max)
-        DomainRandomization(env, 2 * len(spans), cfg.seed + 13)
+        DomainRandomization(env, 2 * len(spans), cfg.algo.seed + 13)
         policy = policy_from_config(cfg).to(device)
         results, traces = {}, {}
         phases = (
