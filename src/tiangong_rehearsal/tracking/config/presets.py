@@ -1,0 +1,104 @@
+"""Ordered tracking terms. Their order also fixes floating-point reward accumulation."""
+
+from ..mdp import rewards as r
+from .terms import RewTerm
+
+DRIFT_FORMS = {
+    "exp50": dict(form="exp", scale=0.05),
+    "exp150": dict(form="exp", scale=0.15),
+    "pseudo_huber100": dict(form="pseudo_huber", scale=0.10),
+}
+
+
+def term(func, weight, **params):
+    return RewTerm(func, weight, params)
+
+
+def penalty(func, weight, **params):
+    return RewTerm(func, weight, params, positive=False)
+
+
+def common(legacy=False):
+    terms = {
+        "body_position": term(r.body_position, 1, scale=0.3),
+        "body_orientation": term(r.body_orientation, 1, scale=0.4),
+        "body_velocity": term(r.body_velocity, 1, scale=1.0),
+        "body_angular_velocity": term(r.body_angular_velocity, 1, scale=3.14),
+        "root_height": term(r.root_height, 0.5, scale=0.3),
+        "root_orientation": term(r.root_orientation, 0.5, scale=0.4),
+    }
+    if legacy:
+        terms["fingers"] = term(r.camera_fingertips, 1, scale=0.05)
+    return terms | {
+        "camera_position": term(r.camera_position, 0.5, scale=0.08),
+        "camera_orientation": term(r.camera_orientation, 0.5, scale=0.20),
+        "action_rate": penalty(r.action_rate, 0.1, scaled=not legacy),
+        "joint_limit": penalty(r.joint_limit, 2, all_axes=legacy, fraction=0.45),
+        "self_collision": penalty(r.collision_cost, 0.5, scale=0.03),
+    }
+
+
+def fixed_positions(weight):
+    return {
+        "stance_body_position": term(r.fixed_world_positions, 0.5 * weight, start=0, stop=3, scale=0.20),
+        "arm_body_position": term(r.fixed_world_positions, 0.5 * weight, start=3, stop=7, scale=0.20),
+    } if weight else {}
+
+
+def standing(action_dim, drift):
+    return {
+        "wrist_position": term(r.wrist_position, 1, scale=0.04),
+        "wrist_orientation": term(r.wrist_orientation, 1, scale=0.3),
+        "upper_joints": term(r.joint_group, 1, axes=[12, action_dim], scale=0.3, mean=False),
+        "foot_slip": penalty(r.foot_slip, 1, scale=0.1, contact_height=0.010, contact_width=0.002),
+        "pelvis_xy": penalty(r.pelvis_offset, 1, **DRIFT_FORMS[drift]),
+    }
+
+
+def coarse_standing(action_dim):
+    return {
+        "wrist_position": term(r.wrist_position, 0.5, scale=0.04),
+        "wrist_position_coarse": term(r.wrist_position, 0.5, scale=0.15),
+        "upper_joints": term(r.joint_group, 0.5, axes=[12, action_dim], scale=0.1),
+        "upper_joints_coarse": term(r.joint_group, 0.5, axes=[12, action_dim], scale=0.3),
+    }
+
+
+def limbs():
+    terms = {}
+    groups = (("left_leg", 0, 6, 0.5), ("right_leg", 6, 12, 0.5), ("waist", 12, 15, 0.2),
+              ("left_arm", 15, 22, 0.4), ("right_arm", 22, 29, 0.4))
+    for name, start, stop, weight in groups:
+        terms[name] = term(r.joint_group, 0.5 * weight, axes=[start, stop], scale=0.1)
+        terms[name + "_coarse"] = term(r.joint_group, 0.5 * weight, axes=[start, stop], scale=0.3, kind="cauchy")
+    return terms | {
+        "fingertips_camera": term(r.camera_fingertips, 0.5, scale=0.025, per_hand=True),
+        "fingertips_camera_coarse": term(r.camera_fingertips, 0.5, scale=0.15, kind="cauchy", per_hand=True),
+        "self_collision": penalty(r.arm_torso_clearance, 1, margin=0.005, scale=0.01),
+    }
+
+
+def planted():
+    return {
+        "root_planar_velocity": term(r.root_planar_velocity, 1, scale=0.1),
+        "feet_planted": penalty(r.feet_planted, 0.5, speed_scale=0.1, height_scale=0.02),
+    }
+
+
+def reward_terms(mode, profile, drift, position_weight):
+    terms = common(mode == "legacy") | fixed_positions(position_weight)
+    if mode in ("midpoint", "residual", "passthrough"):
+        terms["fingers_camera"] = term(r.camera_fingertips, 0.5, scale=0.025)
+    if mode in ("midpoint", "residual"):
+        terms["fingers_wrist"] = term(r.wrist_fingertips, 0.5, scale=0.025)
+        terms["hand_joints"] = term(r.joint_group, 1, axes="hand", scale=0.2, mean=False)
+    if mode in ("body", "passthrough"):
+        n = 29 if mode == "body" else 31
+        terms.update(standing(n, drift))
+        if profile != "v1":
+            terms.update(coarse_standing(n))
+            if profile == "v3":
+                del terms["upper_joints"], terms["upper_joints_coarse"]
+                terms.update(limbs())
+            terms.update(planted())
+    return terms

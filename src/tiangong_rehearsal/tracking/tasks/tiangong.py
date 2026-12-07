@@ -5,6 +5,9 @@ import torch
 import warp as wp
 
 from ..asset import HAND, HEAD
+from ..config.presets import reward_terms
+from ..config.terms import TerminationCfg
+from ..mdp.manager import RewardManager
 from .kinematics import CollisionProxy, Kinematics, mesh_points, wrist_points
 from .rewards import PROFILE_CEILING, REWARD_PROFILES, imagined_actor_reward, reward_ceiling, tracking_reward
 from .state import rot, split, state
@@ -54,6 +57,10 @@ class TiangongTrackingTask:
         self.reward_profile = reward_profile
         self.critic_offset = reward_profile != "v1"
         self.reward_max = reward_ceiling(action_mode) + body_position_weight + PROFILE_CEILING[reward_profile]
+        self.reward_manager = RewardManager(
+            reward_terms(action_mode, reward_profile, pelvis_drift, body_position_weight),
+            TerminationCfg(drift_limit=0.5 if self.critic_offset else None), fall_penalty,
+        )
         self.env = env
         self.device = env.device
         self.fk = Kinematics(device=self.device)
