@@ -19,7 +19,7 @@ from .tasks.reference_bank import panel_spans
 from .runners.evaluation import evaluate
 from .tasks.domain_randomization import DomainRandomization
 from .models.sonic import policy_from_config
-from .tasks.reference_bank import ReferenceMotionBank
+
 from .config.load import load_run_config
 from .tasks.tiangong import TrackingTask
 
@@ -193,11 +193,11 @@ def replay(
     metadata["gpu"] = torch.cuda.get_device_name(device)
     sim = physics_config(device)
     with launch_simulation(sim, {"device": device}):
-        env = TrackingEnv(sim, metadata["simulation_envs"], seed=cfg.algo.seed)
+        env = TrackingEnv(sim, metadata["simulation_envs"], seed=cfg.algo.seed, servo=cfg.task.servo)
         if env.meta["xml_sha256"] != setup["asset"]:
             raise ValueError("Physical asset fingerprint mismatch")
         task = TrackingTask(env, cfg.task)
-        bank = ReferenceMotionBank(spans, task.fk, device, task.action_mode, task.reward_max)
+        bank = task.reference_bank(spans)
         DomainRandomization(env, 2 * len(spans), cfg.algo.seed + 13)
         policy = policy_from_config(cfg).to(device)
         results, traces = {}, {}

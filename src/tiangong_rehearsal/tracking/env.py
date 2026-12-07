@@ -10,12 +10,33 @@ import warp as wp
 from .asset import ASSET, HAND, HEAD
 
 
+from .config.servo import ServosCfg
+
+
+class ServoFilter:
+    def __init__(self, cfg, device):
+        groups = [cfg.neck]*2 + [cfg.hand]*12
+        self.active = any(s.rate_limit is not None or s.command_period > 1 for s in groups)
+        self.delta = torch.tensor([float("inf") if s.rate_limit is None else .02*s.rate_limit for s in groups],
+                                  device=device)
+        self.period = torch.tensor([s.command_period for s in groups], device=device)
+
+    def apply(self, command, last, age):
+        if not self.active:
+            return command
+        previous = last[..., 29:]
+        change = (command[..., 29:] - previous).clamp(-self.delta, self.delta)
+        update = age.unsqueeze(-1) % self.period == 0
+        target = torch.where(update, previous + change, previous)
+        return torch.cat((command[..., :29], target), -1)
+
+
 class DelayQueue:
-    def __init__(self, pose, delays):
+    def __init__(self, pose, delays, max_delay=0):
         if pose.shape != delays.shape or delays.min().item() < 0:
             raise ValueError("Delay and pose must have equal shapes and nonnegative delays")
         self.delay = delays.long()
-        self.depth = int(delays.max().item()) + 1
+        self.depth = max(int(delays.max().item()), max_delay) + 1
         self.history = [pose.clone() for _ in range(self.depth)]
 
     def reset(self, ids, pose):
@@ -27,13 +48,19 @@ class DelayQueue:
         return torch.stack(self.history, dim=-1).gather(-1, self.delay.unsqueeze(-1)).squeeze(-1)
 
 
-def draw_delays(names, count, generator, device):
+def draw_delays(names, count, generator, device, servo=None):
     delay = torch.zeros((count, len(names)), dtype=torch.long, device=device)
     for i, name in enumerate(names):
         if name in HEAD or name in HAND:
             continue
         first = 3 if name.startswith(("hip_", "knee_", "ankle_")) else 1
         delay[:, i] = torch.randint(first, first + 2, (count,), generator=generator, device=device)
+    if servo is not None:
+        for group, cfg in ((HEAD, servo.neck), (HAND, servo.hand)):
+            lo, hi = cfg.delay_substeps
+            if hi:
+                sample = lo if lo == hi else torch.randint(lo, hi+1, (count, 1), generator=generator, device=device)
+                delay[:, [names.index(n) for n in group]] = sample
     return delay
 
 
@@ -46,7 +73,7 @@ def physics_config(device):
 
 
 class TrackingEnv:
-    def __init__(self, cfg, count, seed=0, asset=ASSET):
+    def __init__(self, cfg, count, seed=0, asset=ASSET, servo=None):
         import mujoco
         from isaaclab.sim import SimulationContext
         from isaaclab_newton.physics.newton_manager_cfg import NewtonBuilderCfg
@@ -84,8 +111,12 @@ class TrackingEnv:
         self.drive_target = self.drive_q if self.ctrl.shape[1] == self.mj.nq else self.drive_v
         self.rb_names = [s.rsplit("/", 1)[-1] for s in self.model.body_label[:self.model.body_count//count]]
         self.generator = torch.Generator(device=self.device).manual_seed(seed)
-        delay = draw_delays(self.drives, count, self.generator, self.device)
-        self.queue = DelayQueue(torch.zeros_like(delay, dtype=torch.float32), delay)
+        self.servo = servo if servo is not None else ServosCfg()
+        self.filter = ServoFilter(self.servo, self.device)
+        self.servo_age = torch.zeros(count, device=self.device, dtype=torch.long)
+        self._set_head_hand_gains()
+        delay = draw_delays(self.drives, count, self.generator, self.device, self.servo)
+        self.queue = DelayQueue(torch.zeros_like(delay, dtype=torch.float32), delay, self.servo.max_delay)
         limits = np.array([self.mj.joint(n).range for n in self.drives])
         for follower, (driver, multiplier) in self.meta["followers"].items():
             j = self.drives.index(driver)
@@ -95,6 +126,20 @@ class TrackingEnv:
         self.effort = torch.tensor([self.meta["parameters"][n]["effort_limit_sim"] for n in self.drives],
                                    device=self.device)
         self._init_contact_meter()
+
+    def _set_head_hand_gains(self):
+        solver = self.solver
+        joint = solver.mjc_jnt_to_newton_jnt.numpy()[0]
+        names = [self.model.joint_label[i].rsplit("/", 1)[-1] for i in joint]
+        gain = wp.to_torch(solver.mjw_model.actuator_gainprm)
+        bias = wp.to_torch(solver.mjw_model.actuator_biasprm)
+        for a, (j, _) in enumerate(solver.mj_model.actuator_trnid):
+            name = names[j]
+            if name in HEAD or name in HAND:
+                cfg = self.servo.neck if name in HEAD else self.servo.hand
+                gain[..., a, 0] = cfg.stiffness
+                bias[..., a, 1] = -cfg.stiffness
+                bias[..., a, 2] = -cfg.damping
 
     def _init_contact_meter(self):
         import mujoco
@@ -153,6 +198,7 @@ class TrackingEnv:
         if hinge_vel is not None:
             v[ids[:, None], self.vix] = torch.as_tensor(hinge_vel, dtype=v.dtype, device=v.device)
         targets = q[ids[:, None], self.drive_q]
+        self.servo_age[ids] = 0
         self.queue.reset(ids, targets)
         self.ctrl[ids[:, None], self.drive_target] = targets
         arts = wp.from_torch(torch.arange(self.count, dtype=torch.int32, device=self.device).view(-1, 1))
@@ -166,6 +212,9 @@ class TrackingEnv:
 
     def step(self, command, measure=False):
         command = command.clamp(self.lo, self.hi)
+        if self.filter.active:
+            command = self.filter.apply(command, self.queue.history[0], self.servo_age)
+            self.servo_age += 1
         impulses, actual = [], []
         for _ in range(4):
             target = self.queue.push(command)

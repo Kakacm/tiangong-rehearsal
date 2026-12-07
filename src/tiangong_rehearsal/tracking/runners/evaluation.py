@@ -20,7 +20,7 @@ def evaluate(task, bank, policy, seed, horizon, record=False, trace=False, quali
     clip = lanes % clip_count
     human_branch = (lanes >= clip_count) & (lanes < used)
     generator = torch.Generator(device=env.device).manual_seed(seed)
-    delays = draw_delays(env.drives, clip_count, generator, env.device)
+    delays = draw_delays(env.drives, clip_count, generator, env.device, env.servo)
     env.queue.delay.copy_(delays[clip])
     frame = bank.starts[clip].clone()
     if ((bank.ends[clip] - frame) < horizon).any():
@@ -43,8 +43,7 @@ def evaluate(task, bank, policy, seed, horizon, record=False, trace=False, quali
         reference = bank.window(frame)
         action, hand, _ = policy.commands(reference, split(current).rotation, history, human_branch)
         next_frame = frame + 1
-        target = bank.arr["q"][next_frame] if task.needs_reference else None
-        effective, contact = env.step(task.command(action, 0.0, target, hand), measure=True)
+        effective, contact = env.step(task.drive_command(action, 0.0, bank, next_frame, reference, hand), measure=True)
         current = task.read()
         actual = task.geom(*task.actual_fk())
         scored = task.reward(

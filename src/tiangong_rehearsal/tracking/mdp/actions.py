@@ -43,10 +43,13 @@ class BodyAction(StandingAction):
     action_dim = 29
     needs_reference = True
 
-    def command(self, a, offset, reference=None, hand_angles=None):
-        if a.shape[-1] != self.action_dim or reference is None:
-            raise ValueError("Need 29 body actions and the next reference for the neck and Revo2")
-        return self._command(a, offset, reference[..., self.action_dim:])
+    def command(self, a, offset, reference=None, hand_angles=None, *, head_hand_commands=None):
+        other = head_hand_commands
+        if other is None and reference is not None:
+            other = reference[..., self.action_dim:]
+        if a.shape[-1] != self.action_dim or other is None or other.shape != (*a.shape[:-1], 14):
+            raise ValueError("Need 29 body actions and 14 neck/Revo2 targets")
+        return self._command(a, offset, other)
 
 
 class PassthroughAction(StandingAction):

@@ -17,7 +17,9 @@ import torch
 
 from .asset import sha
 from .reference import OUT, atomic_json
-from .config.load import load_run_config
+from .config.load import load_run_config, run_config_dict
+from .head_hand import measurement
+from .runners.config import overrides
 from .tasks.reference_bank import select_reference_spans
 
 METRICS = (
@@ -35,6 +37,7 @@ METRICS = (
     "left_leg_rms_deg",
     "right_leg_rms_deg",
     "clearance_mm",
+    *measurement.METRICS,
 )
 SIDES = {"left_arm": slice(15, 22), "right_arm": slice(22, 29), "left_leg": slice(0, 6), "right_leg": slice(6, 12)}
 ROLES = ("heldout", "long_heldout", "train", "eval_split", "unused")
@@ -137,8 +140,7 @@ def rollout(task, bank, policy, delays, max_steps=None):
         reference = bank.window(frame)
         action, hand, _ = policy.commands(reference, split(current).rotation, history, robot_branch)
         next_frame = torch.minimum(frame + 1, last)
-        target = ref["q"][next_frame] if task.needs_reference else None
-        env.step(task.command(action, 0.0, target, hand))
+        env.step(task.drive_command(action, 0.0, bank, next_frame, reference, hand))
         current = task.read()
         position, rotation, velocity, _, joints, _ = split(current)
         p, R = task.actual_fk()
@@ -170,6 +172,8 @@ def rollout(task, bank, policy, delays, max_steps=None):
                     tip_mm[:, 1],
                     *side_rms,
                     1000 * task.proxy.distance(p, R),
+                    *measurement.tracking_terms(joints, bp, br, camera, camera_rotation, tips, ref, next_frame),
+                    *joints[:, 29:].unbind(-1), *ref["q"][next_frame, 29:].unbind(-1),
                 ),
                 -1,
             )[:spans]
@@ -236,12 +240,12 @@ def worker(plan_path, shard, part):
     from .env import TrackingEnv, draw_delays, physics_config
     from .models.sonic import policy_from_config
     from .tasks.domain_randomization import DomainRandomization
-    from .tasks.reference_bank import ReferenceMotionBank
+
     from .tasks.tiangong import TrackingTask
 
     plan = json.loads(plan_path.read_bytes())
     setup = json.loads((Path(plan["run"]) / "setup.json").read_bytes())
-    cfg = load_run_config(setup)
+    cfg = load_run_config(plan["config"])
     index_path = OUT / "index.json"
     if sha(index_path) != setup["index_sha256"]:
         raise ValueError("Local reference index differs from the run's")
@@ -252,9 +256,9 @@ def worker(plan_path, shard, part):
     torch.set_float32_matmul_precision("high")
     device = "cuda:0"
     sim = physics_config(device)
-    summaries, traces, frames, frame_roles = [], [], [], []
+    summaries, traces, frames, frame_roles, lag = [], [], [], [], []
     with launch_simulation(sim, {"device": device}):
-        env = TrackingEnv(sim, plan["envs"], seed=cfg.algo.seed)
+        env = TrackingEnv(sim, plan["envs"], seed=cfg.algo.seed, servo=cfg.task.servo)
         if env.meta["xml_sha256"] != setup["asset"]:
             raise ValueError("Physical asset fingerprint mismatch")
         task = TrackingTask(env, cfg.task)
@@ -268,20 +272,26 @@ def worker(plan_path, shard, part):
         for begin in range(0, len(rows), plan["envs"]):
             batch = sorted(rows[begin : begin + plan["envs"]])
             selection = [(records[i], records[i]["spans"][j]) for i, j, _ in batch]
-            bank = ReferenceMotionBank(selection, task.fk, device, task.action_mode, task.reward_max)
-            delays = draw_delays(env.drives, len(selection), generator, device)
+            bank = task.reference_bank(selection)
+            delays = draw_delays(env.drives, len(selection), generator, device, env.servo)
             values, scored, fell, path, planned = rollout(task, bank, policy, delays, plan["max_steps"])
             roles = [role for *_, role in batch]
             batch_rows, batch_traces = span_rows(bank.manifest, roles, values, scored, fell, path, planned)
+            for lane, row in enumerate(batch_rows):
+                signals = values[scored[:, lane], lane, len(METRICS):]
+                moments = measurement.lag_moments(*np.split(signals, 2, axis=-1))
+                for group, stats in measurement.lag_summary(moments).items():
+                    row[group+"_lag_ms"] = stats["ms"] if stats else None
+                lag.append(moments)
             summaries += batch_rows
             traces += batch_traces
-            frames.append(values[scored])
+            frames.append(values[scored][:, :len(METRICS)])
             role_ids = np.array([ROLES.index(role) for role in roles], dtype=np.int8)
             frame_roles.append(np.broadcast_to(role_ids, scored.shape)[scored])
             print(f"shard {shard}: {begin + len(batch)}/{len(rows)} spans", flush=True)
     np.savez(
         part,
-        frames=np.concatenate(frames).astype(np.float32),
+        frames=np.concatenate(frames).astype(np.float32), lag=np.stack(lag),
         roles=np.concatenate(frame_roles),
         traces=np.concatenate(traces) if traces else np.zeros(0, np.float32),
         trace_lengths=np.array([len(t) for t in traces], dtype=np.int64),
@@ -366,6 +376,9 @@ def main():
     parser.add_argument("--gpus", nargs="+", default=["0"])
     parser.add_argument("--codec-splits", type=Path, help="Local copy of the run's codec split manifest")
     parser.add_argument("--eval-panel", type=Path, help="Local copy of the run's evaluation panel")
+    parser.add_argument("--head-hand", help="reference or decoder:<head_hand.pt>")
+    parser.add_argument("--set", dest="settings", action="append", default=[], metavar="task.servo.GROUP.KEY=JSON",
+                        help="Override neck/hand stiffness, damping, rate_limit, delay_substeps or command_period")
     parser.add_argument("--worker", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.worker is not None:
@@ -379,6 +392,16 @@ def main():
         raise ValueError("Local reference index differs from the run's")
     index = json.loads(index_path.read_bytes())
     config = run_config(setup, args.codec_splits, args.eval_panel)
+    if any(not v.startswith("task.servo.") for v in args.settings):
+        parser.error("Evaluation --set accepts task.servo fields")
+    if args.head_hand:
+        mode, _, path = args.head_hand.partition(":")
+        if (mode == "reference" and path) or (mode == "decoder" and not path) or mode not in ("reference", "decoder"):
+            parser.error("--head-hand expects reference or decoder:<head_hand.pt>")
+        args.settings += ["task.action.head_hand="+json.dumps(mode),
+                          "task.action.head_hand_checkpoint="+json.dumps(str(Path(path).resolve()) if path else None),
+                          "task.action.head_hand_checkpoint_sha256="+json.dumps(sha(path) if path else None)]
+    config = overrides(config, args.settings)
     checkpoint, selection = select_checkpoint(args.run, args.checkpoint)
     roles = source_roles(index, config, digest)
     spans = plan_spans(index, roles, set(args.roles), args.sample, config.data.data_seed)
@@ -390,7 +413,7 @@ def main():
         envs=args.envs,
         shards=len(args.gpus),
         max_steps=round(args.max_seconds * CONTROL_HZ) if args.max_seconds else None,
-        spans=spans,
+        spans=spans, config=run_config_dict(config),
     )
     atomic_json(args.out / "plan.json", plan)
     print(f"{len(spans)} spans with {checkpoint.name} ({selection['selection']}) on GPUs {args.gpus}", flush=True)
@@ -404,11 +427,12 @@ def main():
     if any(process.wait() for process in workers):
         raise SystemExit("An evaluation worker failed")
 
-    rows, frames, frame_roles, traces = [], [], [], []
+    rows, frames, frame_roles, traces, lag = [], [], [], [], []
     for k in range(len(args.gpus)):
         part = np.load(args.out / f"part-{k}.npz")
         rows += json.loads(part["summaries"].tobytes())
         frames.append(part["frames"])
+        lag.extend(part["lag"])
         frame_roles.append(part["roles"])
         traces += np.split(part["traces"], np.cumsum(part["trace_lengths"])[:-1])
     frames, frame_roles = np.concatenate(frames), np.concatenate(frame_roles)
@@ -417,6 +441,9 @@ def main():
         writer.writeheader()
         writer.writerows(rows)
     summary = summarize(rows, frames, frame_roles, traces)
+    for role, group in summary.items():
+        selected = [m for m, r in zip(lag, rows) if role == "all" or r["role"] == role]
+        group["head_hand_lag"] = measurement.lag_summary(np.sum(selected, axis=0))
     atomic_json(
         args.out / "summary.json",
         dict(
@@ -424,7 +451,7 @@ def main():
             checkpoint=checkpoint.name,
             checkpoint_sha256=plan["checkpoint_sha256"],
             **selection,
-            max_seconds=args.max_seconds,
+            max_seconds=args.max_seconds, head_hand=plan["config"]["task"]["action"], servo=plan["config"]["task"]["servo"],
             metrics=dict(
                 drift_mm="pelvis XY distance from the span's first frame",
                 body_world_mm="mean over 14 links of the world-frame position error",

@@ -2,6 +2,7 @@ from dataclasses import dataclass, field, fields
 from math import isfinite
 
 from .curriculum import CurriculumCfg
+from .servo import ServosCfg
 from .terms import ObservationCfg, RewTerm, TerminationCfg
 
 
@@ -12,8 +13,15 @@ DEFAULT_ACTION = "passthrough"
 @dataclass
 class ActionCfg:
     mode: str = DEFAULT_ACTION
+    head_hand: str = "reference"
+    head_hand_checkpoint: str | None = None
+    head_hand_checkpoint_sha256: str | None = None
 
     def __post_init__(self):
+        if self.head_hand not in ("reference", "decoder") or self.head_hand == "decoder" and self.mode != "body":
+            raise ValueError("A separate head/hand decoder requires a body policy")
+        if self.head_hand == "decoder" and not self.head_hand_checkpoint:
+            raise ValueError("The decoder requires a head_hand_checkpoint")
         if self.mode not in ACTION_MODES:
             raise ValueError(f"Unsupported action mode {self.mode!r}. Choose passthrough or body.")
 
@@ -26,6 +34,7 @@ class TaskCfg:
     observations: ObservationCfg = field(default_factory=ObservationCfg)
     fall_penalty: float = 0.0
     curriculum: CurriculumCfg = field(default_factory=CurriculumCfg)
+    servo: ServosCfg = field(default_factory=ServosCfg)
 
     def __post_init__(self):
         self.curriculum.validate(self.rewards, self.terminations)

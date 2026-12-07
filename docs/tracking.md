@@ -58,12 +58,30 @@
 
 这组结果衡量下一帧参考预测。每个关节、每只手的拇指尖和食指尖的样本数与分位数保存在运行目录的 `metrics.json`。训练曲线保存在 W&B 项目 `tiangong-rehearsal` 的 `head_hand` 组。
 
+### 头手命令与闭环测量
+
+身体动作模式可通过 `task.action.head_hand` 选择 `reference` 或 `decoder`。解码模式从 `head_hand_checkpoint` 加载冻结的 40 维 tokenizer，按颈部、左手、右手的顺序执行 14 路限幅目标。物理采样、想象展开和评测使用相同的命令。训练设置记录权重的 SHA-256。[命令生成](../src/tiangong_rehearsal/tracking/tasks/tiangong.py)
+
+`task.servo.neck` 和 `task.servo.hand` 配置位置增益、阻尼、速率上限（rad/s）、保持周期（控制步）和延时范围（5 ms 子步，含两端）。颈部默认增益 20/1，手为 8/0.15，沿用资产中的模拟值。默认每 20 ms 刷新目标，额外延时为零，速率不限。启用保持后只在刷新步改变目标，每次变化不超过 `rate_limit × 0.02`。限幅和保持后的命令通过延时队列进入 PD。[伺服配置](../src/tiangong_rehearsal/tracking/config/servo.py) · [执行器](../src/tiangong_rehearsal/tracking/env.py)
+
+使用 v3 第 2,000 轮权重，从正式 eval split 固定抽取 32 个片段，每段最多 12 s，指标覆盖各自首次跌倒前的轨迹。角度是每帧组内平均绝对误差。相机系指尖按左右拇指和食指四点取平均。正滞后表示实测角落后于参考，互相关分辨率为 20 ms。
+
+| 指令与模拟设置 | 颈 / 左手 / 右手滞后（ms） | 颈、左、右角误差平均 / P95（°） | 指尖平均 / P95（mm） | 手臂 / 颈 / 手指替换量均值（mm） |
+| --- | --- | --- | --- | --- |
+| 参考，默认伺服 | 40 / 0 / 0 | 0.14/0.42、0.20/0.57、0.21/0.57 | 205.7 / 378.7 | 205.5 / 1.77 / 0.41 |
+| 解码，默认伺服 | 40 / 0 / 0 | 0.15/0.43、0.22/0.65、0.23/0.64 | 203.3 / 356.8 | 203.1 / 1.82 / 0.45 |
+| 解码，限速、10 ms 延时 | 40 / 40 / 40 | 0.17/0.52、0.61/2.53、0.61/2.24 | 211.2 / 339.6 | 211.0 / 2.04 / 1.21 |
+| 解码，半速、20 ms 延时、隔步更新 | 60 / 160 / 180 | 0.21/0.69、2.55/10.35、2.81/10.73 | 211.8 / 366.1 | 211.6 / 2.64 / 4.87 |
+
+两组敏感性实验取资产中的颈和手模拟速度上限 7.645 和 2.2685 rad/s，以及这两者的一半。分解先把参考手形放到实际腕上，再相对实际躯干替换成参考颈姿，最后对齐到参考臂姿。三段**向量**之和等于总误差向量。表中分别给出各段长度的均值。默认解码下，同时替换颈和手指使指尖改变 1.97 mm，原误差为 203.3 mm。这批片段的直接几何误差主要来自手臂相对躯干的跟踪；身体策略看到头手状态后的收益仍需训练对照测量。实机需测量颈与左右 Revo2 的 PD 响应、速度与饱和、命令更新/保持周期，以及单向延时及其抖动。[误差分解与滞后](../src/tiangong_rehearsal/tracking/head_hand/measurement.py)
+
 SuperMimic 先将物理转移写入回放，再用连续 8 个状态拟合 7 次转移。策略从回放的起点展开 32 步，每一步都从预测状态构造朝向特征和本体历史。当前控制步的 4 个延时子步目标进入动力学。演员目标用存活概率和 critic 的末态值，critic 用有参考支持的时间步拟合 GAE 目标。PPO 每轮采集 24 步，调用 SONIC 发布版的回报、损失和 KL 调度。[动力学学习](../src/tiangong_rehearsal/tracking/learners/world_model.py) · [策略学习](../src/tiangong_rehearsal/tracking/learners/policy.py) · [PPO](../src/tiangong_rehearsal/tracking/learners/ppo.py)
 
 ## 校准、回放与运维入口
 
 | 用途 | 命令或文件 |
 | --- | --- |
+| 测头手闭环滞后和误差分解 | `python -m tiangong_rehearsal.tracking.evaluate_corpus --run runs/tracking/body_v3_eval/model --out /tmp/hh_eval --head-hand decoder:data/tracking/head_hand/tokenizer_v1/head_hand.pt --roles eval_split --sample 32 --max-seconds 12 --gpus 1`，可追加 `--set task.servo.hand.rate_limit=2.2685` |
 | 离线训练头手 token 并对比基线 | `python -m tiangong_rehearsal.tracking.head_hand.train --out data/tracking/head_hand/tokenizer_v1 --exclude-setup runs/tracking/body_v3_eval/model/setup.json` |
 | 训练身体课程 | `python -m tiangong_rehearsal.tracking.train --preset body_v4 --method sm --out runs/tracking/v4` |
 | 构建参考缓存、拟合并确认手角 | `python -m tiangong_rehearsal.tracking.calibration.data`、`python -m tiangong_rehearsal.tracking.calibration.hands --help` |

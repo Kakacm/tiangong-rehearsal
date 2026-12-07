@@ -34,6 +34,7 @@ def test_optical_hand_layout_and_placeholder_mask():
 def test_true_next_control_step_and_no_privileged_targets_at_inference():
     bank=object.__new__(Bank)
     bank.passthrough=True
+    bank.tokenizer=None
     bank.offset=torch.arange(10)*5
     t=torch.arange(63,dtype=torch.float)
     bank.arr=dict(q=t[:,None].expand(-1,43),qd=t[:,None].expand(-1,43),root_R=torch.eye(3).expand(63,3,3),

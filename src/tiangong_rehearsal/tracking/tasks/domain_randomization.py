@@ -87,6 +87,11 @@ class DomainRandomization:
         self.timer[:nominal] = 1_000_000
         self.push_count = 0
 
+    def reset_delays(self, ids, generator):
+        from ..env import draw_delays
+        env = self.env
+        env.queue.delay[ids] = draw_delays(env.drives, len(ids), generator, env.device, env.servo)
+
     def push(self, scale=1.0):
         e = self.env
         self.timer -= 1

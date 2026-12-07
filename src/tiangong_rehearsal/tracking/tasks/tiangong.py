@@ -4,12 +4,14 @@ import numpy as np
 import torch
 import warp as wp
 
+from ..asset import sha
 from ..config.load import legacy_task_cfg
 from ..config.task import DEFAULT_ACTION, TaskCfg
 from ..mdp.actions import ACTIONS
 from ..mdp.context import RewardContext
 from ..mdp.manager import RewardManager
 from .kinematics import CollisionProxy, Kinematics, mesh_points, wrist_points
+from .reference_bank import ReferenceMotionBank
 from .rewards import imagined_actor_reward
 from .state import rot, split, state
 
@@ -42,6 +44,15 @@ class TrackingTask:
         self.reward_manager = RewardManager(cfg)
         self.env = env
         self.device = env.device
+        self.tokenizer = None
+        self.tokenizer_sha = None
+        if cfg.action.head_hand == "decoder":
+            from ..models.head_hand import load_tokenizer
+            path = cfg.action.head_hand_checkpoint
+            self.tokenizer_sha = sha(path)
+            if cfg.action.head_hand_checkpoint_sha256 not in (None, self.tokenizer_sha):
+                raise ValueError("Head/hand checkpoint fingerprint mismatch")
+            self.tokenizer = load_tokenizer(path, self.device)
         self.fk = Kinematics(device=self.device)
         self.proxy = CollisionProxy(self.fk)
         m = self.fk.model
@@ -121,6 +132,15 @@ class TrackingTask:
     @property
     def fall_penalty(self):
         return self.cfg.fall_penalty
+
+    def reference_bank(self, spans):
+        return ReferenceMotionBank(spans, self.fk, self.device, self.action_mode, self.reward_max, self.tokenizer)
+
+    def drive_command(self, action, offset, bank, next_frame, window, hand):
+        if self.tokenizer is not None:
+            return self.action.command(action, offset, head_hand_commands=window["head_hand_commands"])
+        target = bank.arr["q"][next_frame] if self.needs_reference else None
+        return self.command(action, offset, target, hand)
 
     def read(self):
         env = self.env

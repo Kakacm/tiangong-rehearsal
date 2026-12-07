@@ -13,7 +13,7 @@ from .reference import DT
 from .runners.evaluation import evaluate
 from .tasks.domain_randomization import DomainRandomization
 from .models.sonic import policy_from_config
-from .tasks.reference_bank import ReferenceMotionBank
+
 from .tasks.state import rot
 from .config.load import load_run_config
 from .tasks.tiangong import TrackingTask
@@ -65,11 +65,11 @@ def capture(run, output, expected_sha, cohort_manifest=None, weights="final.pt",
         ck=torch.load(checkpoint,map_location=dev,weights_only=True)
         policy.load_state_dict(ck["policy"] if "policy" in ck else ck)
         e = len(policy.encoders)
-        env = TrackingEnv(sim, max(32, e*k+1), seed=cfg.algo.seed)
+        env = TrackingEnv(sim, max(32, e*k+1), seed=cfg.algo.seed, servo=cfg.task.servo)
         if env.meta["xml_sha256"] != result["asset"]:
             raise ValueError("Evaluation asset fingerprint mismatch")
         task = RecordedTask(env, e*k, cfg.task)
-        bank = ReferenceMotionBank(spans, task.fk, dev, task.action_mode, task.reward_max)
+        bank = task.reference_bank(spans)
         DomainRandomization(env, e*k, cfg.algo.seed+13)
         metrics, traces = evaluate(task, bank, policy, cfg.data.data_seed+2, horizon, trace=True)
         if len(task.poses) != horizon+1:

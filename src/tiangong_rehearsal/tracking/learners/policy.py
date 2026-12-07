@@ -49,14 +49,15 @@ class ImaginedRollout:
 
 def _sample_start(replay, batch_size, generator, check_grad, paired):
     times, lanes = replay.sample(batch_size, 1, generator)
-    start = replay.fields(times[0], lanes[0], START_FIELDS)
+    keys = START_FIELDS + tuple(k for k in ("servo_age", "older_commands") if k in replay.arr)
+    start = replay.fields(times[0], lanes[0], keys)
     if check_grad and paired:
         for _ in range(24):
             full = start["end"] - start["f"] >= HORIZON
             if (full & start["branch"]).any() and (full & ~start["branch"]).any():
                 break
             times, lanes = replay.sample(batch_size, 1, generator)
-            start = replay.fields(times[0], lanes[0], START_FIELDS)
+            start = replay.fields(times[0], lanes[0], keys)
     return start
 
 
@@ -89,6 +90,7 @@ class ActorCriticPolicyLearner:
 
     def imagine(self, start, bank, generator):
         history, last_command = start["hist"], start["last_cmd"]
+        older = start.get("older_commands")
         states = [start["s"]]
         actions, auxiliary, frames, valid = [], [], [], []
         for step in range(HORIZON):
@@ -98,17 +100,21 @@ class ActorCriticPolicyLearner:
             valid.append(requested_frame < start["end"])
             current = states[-1]
             # The relative root orientation in every encoder must depend on this predicted state.
+            window = bank.window(frame, supervision=True)
             action, hand, losses = self.policy.commands(
-                bank.window(frame, supervision=True),
+                window,
                 split(current).rotation,
                 history,
                 start["branch"],
                 auxiliary=True,
                 per_sample=True,
             )
-            reference = bank.arr["q"][frame + 1] if self.task.needs_reference else None
-            command = self.task.command(action, start["offset"], reference, hand)
-            applied = scheduled_actions(last_command, command, start["delays"])
+            command = self.task.drive_command(action, start["offset"], bank, frame + 1, window, hand)
+            if "servo_age" in start:
+                command = self.task.env.filter.apply(command, last_command, start["servo_age"] + step)
+            applied = scheduled_actions(last_command, command, start["delays"], older)
+            if older is not None:
+                older = torch.cat((last_command.unsqueeze(-2), older[..., :-1, :]), -2)
             push = imagined_push(start["timer"], step, generator, self.task.reward_manager.push_scale)
             successor = self.dynamics.step(current, applied, start["context"], push)
             history = history_step(history, proprio(successor, action, self.task.neutral))

@@ -48,6 +48,10 @@ class ReplayBuffer:
         return {k: self.arr[k][time, env] for k in keys}
 
 
-def scheduled_actions(last, now, delay):
+def scheduled_actions(last, now, delay, older=None):
     i = torch.arange(4, device=now.device)
+    if older is not None:
+        commands = torch.cat((now.unsqueeze(-2), last.unsqueeze(-2), older), -2)
+        index = ((delay.unsqueeze(-2) - i[:, None] + 3)//4).clamp_min(0)
+        return commands.gather(-2, index).flatten(-2)
     return torch.where(i[:, None] < delay.unsqueeze(-2), last.unsqueeze(-2), now.unsqueeze(-2)).flatten(-2)

@@ -2,7 +2,6 @@
 
 import torch
 
-from ..env import draw_delays
 from ..tasks.state import history_step, proprio, split
 
 
@@ -26,16 +25,15 @@ class PhysicalCollector:
     def reset(self, ids):
         if not len(ids):
             return
-        env = self.task.env
         frame, clip, reset_bin = self.bank.sample(len(ids), self.generator)
         self.frame[ids], self.clip[ids], self.reset_bin[ids] = frame, clip, reset_bin
         self.previous_action[ids] = 0
         self.episode_return[ids] = 0
         self.episode_steps[ids] = 0
         self.human_branch[ids] = torch.randint(
-            2, (len(ids),), device=env.device, generator=self.generator
+            2, (len(ids),), device=self.task.device, generator=self.generator
         ).bool()
-        env.queue.delay[ids] = draw_delays(env.drives, len(ids), self.generator, env.device)
+        self.domain.reset_delays(ids, self.generator)
         self.task.reset_pose(self.bank, frame, ids)
         current = self.task.read()[ids]
         self.origin_xy[ids] = current[:, :2]
@@ -49,18 +47,23 @@ class PhysicalCollector:
         previous_geom = self.task.geom(*self.task.actual_fk())
         history = self.history.clone()
         branch = self.human_branch.clone()
-        mean, hand, _ = policy.commands(self.bank.window(frame), split(current).rotation, history, branch)
+        window = self.bank.window(frame)
+        mean, hand, _ = policy.commands(window, split(current).rotation, history, branch)
         sigma = noise if log_std is None else log_std.exp().expand_as(mean)
         action = mean + torch.randn(mean.shape, device=env.device, generator=self.generator) * sigma
 
         # Capture the pre-action delay queue and push clock for imagined rollouts.
         delays = env.queue.delay.clone()
         last_command = env.queue.history[0].clone()
+        servo_state = {}
+        if env.filter.active:
+            servo_state["servo_age"] = env.servo_age.clone()
+        if env.queue.depth > 5:
+            servo_state["older_commands"] = torch.stack(env.queue.history[4:env.queue.depth-1:4], -2)
         previous_action = self.previous_action.clone()
         timer = self.domain.timer.clone()
         origin = self.origin_xy.clone()
-        joint_target = self.bank.arr["q"][frame + 1] if self.task.needs_reference else None
-        command = self.task.command(action, self.domain.offset, joint_target, hand)
+        command = self.task.drive_command(action, self.domain.offset, self.bank, frame + 1, window, hand)
         applied, _ = env.step(command)
         push = self.domain.push(self.task.reward_manager.push_scale)
         successor = self.task.read()
@@ -98,6 +101,7 @@ class PhysicalCollector:
             "branch": branch,
             "hist": history,
             "last_cmd": last_command,
+            **servo_state,
             "old": previous_action,
             "a": action,
             "applied": applied.reshape(len(action), -1),

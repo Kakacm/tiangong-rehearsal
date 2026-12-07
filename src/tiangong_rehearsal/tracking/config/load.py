@@ -10,6 +10,7 @@ from .curriculum import CurriculumCfg
 from .presets import DRIFT_FORMS, TASKS, BodyV2, BodyV3, PassthroughV2, fixed_positions
 from .run import GROUPS, RunConfig
 from .task import ActionCfg, TaskCfg
+from .servo import ServosCfg
 from .terms import ObservationCfg, RewTerm, TerminationCfg
 
 FUNCTIONS = {f"mdp.rewards.{fn.__name__}": fn for fn in (
@@ -96,6 +97,7 @@ def resolved_task(data, preset):
     cls = TASKS.get(preset, TaskCfg)
     return cls(**(data | dict(action=ActionCfg(**data["action"]), rewards=rewards,
                               curriculum=CurriculumCfg.from_dict(data.get("curriculum", {})),
+                              servo=ServosCfg.from_dict(data.get("servo", {})),
                               terminations=TerminationCfg(**data["terminations"]),
                               observations=ObservationCfg(**data["observations"]))))
 

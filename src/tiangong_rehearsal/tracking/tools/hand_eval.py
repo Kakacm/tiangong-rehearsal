@@ -13,7 +13,7 @@ from ..reference import OUT, atomic_json
 from ..tasks.domain_randomization import DomainRandomization
 from ..models.sonic import policy_from_config
 from ..tasks.kinematics import wrist_points
-from ..tasks.reference_bank import ReferenceMotionBank, pick_records
+from ..tasks.reference_bank import pick_records
 from ..tasks.state import history_step, matvec, proprio, rot, split
 from ..config.load import load_run_config
 from ..tasks.tiangong import TrackingTask
@@ -56,7 +56,7 @@ def replay(task, bank, policy, tiles, seed, direct, continuous=False):
     f = (bank.starts[clip] + offset)[ix]
     end = f + lengths[ix]
     g = torch.Generator(device=dev).manual_seed(seed)
-    e.queue.delay.copy_(draw_delays(e.drives, k, g, dev)[ix])
+    e.queue.delay.copy_(draw_delays(e.drives, k, g, dev, e.servo)[ix])
     task.reset_pose(bank, f, lanes)
     s = task.read()
     start_xy = s[:, :2].clone()
@@ -75,7 +75,7 @@ def replay(task, bank, policy, tiles, seed, direct, continuous=False):
         a,decoded,_ = policy.commands(ref,split(s)[1],hist,human)
         b = bank.arr
         refq = b["q"][next_f]
-        cmd = task.command(a,0.,refq if task.needs_reference else None,decoded)
+        cmd = task.drive_command(a, 0., bank, next_f, ref, decoded)
         if direct:
             if task.action_mode=="passthrough":raise ValueError("Passthrough evaluation must use decoded hand commands")
             cmd[:, hand] = refq[:, hand]
@@ -153,12 +153,12 @@ def run(args):
         policy = policy_from_config(cfg).to(dev)
         evaluated = len(policy.encoders)*per
         n = max(32, evaluated) if fixed else evaluated
-        env = TrackingEnv(cfg_sim, n, seed=cfg.algo.seed)
+        env = TrackingEnv(cfg_sim, n, seed=cfg.algo.seed, servo=cfg.task.servo)
         if env.meta["xml_sha256"] != setup["asset"]:
             raise ValueError("Evaluation asset fingerprint mismatch")
         mode = cfg.task.action.mode
         task = TrackingTask(env, cfg.task)
-        bank = ReferenceMotionBank(selection, task.fk, dev, mode, task.reward_max)
+        bank = task.reference_bank(selection)
         DomainRandomization(env, evaluated, cfg.algo.seed+13)
         policy.load_state_dict(torch.load(ckpt,map_location=dev,weights_only=True)["policy"])
         policy.eval()

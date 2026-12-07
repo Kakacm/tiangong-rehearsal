@@ -31,7 +31,7 @@ from ..reference import OUT as REFERENCE_DIR
 from ..reference import atomic_json
 from ..sources import PACKAGE, package_sources
 from ..tasks.domain_randomization import DomainRandomization
-from ..tasks.reference_bank import ReferenceMotionBank, select_reference_spans
+from ..tasks.reference_bank import select_reference_spans
 from ..config.load import load_run_config, run_config_dict
 from ..tasks.tiangong import TrackingTask
 from .checkpoints import load_warm_start, save_checkpoint, verify_restored
@@ -63,12 +63,8 @@ class TrackingRunner:
         }
         training = reference_partition(training, rank, workers)
         print("rank", rank, "device", env.device, "loading training spans", len(training), flush=True)
-        self.bank = ReferenceMotionBank(
-            training, self.task.fk, env.device, self.task.action_mode, self.task.reward_max
-        )
-        self.held = ReferenceMotionBank(
-            held, self.task.fk, env.device, self.task.action_mode, self.task.reward_max
-        )
+        self.bank = self.task.reference_bank(training)
+        self.held = self.task.reference_bank(held)
         self.nominal = 2 * len(held)
         if self.nominal >= env.count:
             raise ValueError("Need at least one randomized training lane")
@@ -81,6 +77,7 @@ class TrackingRunner:
         self.start_iteration = source["iteration"] if source else 0
         self.curriculum = Curriculum(self.task.reward_manager, self.start_iteration)
         self.parent_steps = source["physical_steps"] if source else 0
+        config.task.action.head_hand_checkpoint_sha256 = self.task.tokenizer_sha
         self.summary = self._initial_manifest(global_counts, codec_digest, index_digest)
         torch.cuda.reset_peak_memory_stats()
         self.summary["before"], self.tape = self._evaluate(record=True)
@@ -115,6 +112,7 @@ class TrackingRunner:
             "eval_panel_sha256": sha(self.config.eval.eval_panel) if self.config.eval.eval_panel else None,
             "physical_readback": self.domain.audit,
             "codec_sha256": codec_digest,
+            "head_hand_checkpoint_sha256": self.task.tokenizer_sha,
             "model_features": {
                 "history": 10,
                 "proprio": self.policy.proprio_dim,
@@ -467,7 +465,7 @@ def run(args: RunConfig):
         warm_start = load_warm_start(args, index_digest)
         spans = select_reference_spans(json.loads(index_path.read_bytes()), args.span_selection, index_digest)
         with launch_simulation(sim, {"device": device}):
-            env = TrackingEnv(sim, args.algo.envs, seed=stream_seed)
+            env = TrackingEnv(sim, args.algo.envs, seed=stream_seed, servo=args.task.servo)
             runner = TrackingRunner(
                 args, env, output, rank, workers, stream_seed, index_digest, spans, warm_start
             )
