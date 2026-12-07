@@ -108,12 +108,12 @@ def task():
 
 def test_servo_history_and_deployment_order(task):
     e=task.env
-    old=Task(e,"legacy")
+    body=Task(e,"body")
     cmd=torch.zeros(3,31,requires_grad=True)
     hand=torch.tensor([-3.,3.]*6).expand(3,12).requires_grad_()
     target=task.command(cmd,0.,hand_angles=hand)
-    torch.testing.assert_close(task.neutral[:29],old.neutral[:29])
-    torch.testing.assert_close(task.scale[:29],old.scale[:29])
+    torch.testing.assert_close(task.neutral[:29],body.neutral[:29])
+    torch.testing.assert_close(task.scale[:29],body.scale[:29])
     torch.testing.assert_close(task.neutral[29:31],(e.lo[29:31]+e.hi[29:31])/2)
     torch.testing.assert_close(target[:,31:],hand.clamp(e.lo[31:],e.hi[31:]))
     torch.testing.assert_close(task.command(cmd+2.,1.,hand_angles=hand)[:,31:],target[:,31:])
@@ -153,6 +153,12 @@ def test_reward_wrist_upper_and_support(task):
     assert not {"hand_joints","fingers_wrist","fingers"} & out.keys()
     for k,v in (("upper_joints",1.),("wrist_position",1.),("wrist_orientation",1.),("fingers_camera",.5)):
         assert out[k].item()/DT==pytest.approx(v,abs=1e-5)
+    for side in range(2):
+        for finger in range(2):
+            tips = g["tips"].clone()
+            tips[:, side, finger, 1] += .025
+            score = terms(dict(g, tips=tips))["fingers_camera"].item()/DT
+            assert score == pytest.approx(.5*(3+np.exp(-1))/4, abs=1e-5)
     b["q"][1,31:]+=1
     assert terms(g)["upper_joints"].item()/DT==pytest.approx(1.)
     b["q"][1,12]+=.3

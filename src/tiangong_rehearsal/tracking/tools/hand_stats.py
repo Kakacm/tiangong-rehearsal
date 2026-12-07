@@ -89,7 +89,7 @@ def summarize(rows,a,common=None):
     start=np.r_[0,np.cumsum(steps)[:-1]]
     result={"sources":len(set(r[0] for r in rows)),"spans":len(set(r[1:3] for r in rows)),
             "tiles":n,"planned_steps_per_branch":int(steps.sum())}
-    for j,branch in enumerate(("robot","human")):
+    for j,branch in enumerate(("robot","human")[:a["alive"].shape[1]]):
         actual=a["alive"][:,j]
         keep=actual if common is None else actual & common[:,j]
         ids=source[keep]
@@ -117,6 +117,9 @@ def summarize(rows,a,common=None):
             info[field+"_p95"]=quant(v[vis],np.broadcast_to(ids[:,None],vis.shape)[vis])
             info[field+"_by_tip_p95"]=[quant(v[vis[:,h],h,k],ids[vis[:,h]]) for h in range(2) for k in range(2)]
         result[branch]=info
+    if a["alive"].shape[1] == 1:
+        result["robot"].pop("hand_joint_reward")
+        return result
     shared=a["alive"].all(1)
     if common is not None:
         shared &= common.all(1)
@@ -146,7 +149,7 @@ def source_body(rows,a,common):
     order=np.argsort(ids,kind="stable")
     groups=np.split(order,np.cumsum(np.bincount(ids))[:-1])
     per_branch={}
-    for j,branch in enumerate(("robot","human")):
+    for j,branch in enumerate(("robot","human")[:a["alive"].shape[1]]):
         values=[]
         for group in groups:
             ix=group[common[group,j]]
@@ -171,6 +174,8 @@ def compare(cohorts,entries,out):
             if reference_rows is not None and reference_rows!=rows:
                 raise ValueError("Comparisons must match original source, segment, reset and horizon")
             reference_rows=rows
+            if common is not None and common.shape != a["alive"].shape:
+                raise ValueError("Paired comparisons require the same encoder lanes")
             common=a["alive"].copy() if common is None else common & a["alive"]
             del a
         output={}
@@ -188,7 +193,7 @@ def compare(cohorts,entries,out):
         intervals[cohort]={}
         for label,_,_ in paths[1:]:
             diff={}
-            for branch in ("robot","human"):
+            for branch in per_source[label]:
                 per=per_source[label][branch]-per_source[first][branch]
                 lo,hi=np.percentile(per[draw].mean(1),[2.5,97.5],axis=0)
                 diff[branch]={k:[float(v),float(l),float(h)] for k,v,l,h in

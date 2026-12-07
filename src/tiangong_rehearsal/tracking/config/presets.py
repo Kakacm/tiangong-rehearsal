@@ -22,22 +22,18 @@ def penalty(func, weight, **params):
     return RewTerm(func, weight, params, positive=False)
 
 
-def common(legacy=False):
-    terms = {
+def common():
+    return {
         "body_position": term(r.body_position, 1, scale=0.3),
         "body_orientation": term(r.body_orientation, 1, scale=0.4),
         "body_velocity": term(r.body_velocity, 1, scale=1.0),
         "body_angular_velocity": term(r.body_angular_velocity, 1, scale=3.14),
         "root_height": term(r.root_height, 0.5, scale=0.3),
         "root_orientation": term(r.root_orientation, 0.5, scale=0.4),
-    }
-    if legacy:
-        terms["fingers"] = term(r.camera_fingertips, 1, scale=0.05)
-    return terms | {
         "camera_position": term(r.camera_position, 0.5, scale=0.08),
         "camera_orientation": term(r.camera_orientation, 0.5, scale=0.20),
-        "action_rate": penalty(r.action_rate, 0.1, scaled=not legacy),
-        "joint_limit": penalty(r.joint_limit, 2, all_axes=legacy, fraction=0.45),
+        "action_rate": penalty(r.action_rate, 0.1, scaled=True),
+        "joint_limit": penalty(r.joint_limit, 2, all_axes=False, fraction=0.45),
         "self_collision": penalty(r.collision_cost, 0.5, scale=0.03),
     }
 
@@ -91,13 +87,6 @@ def planted():
 
 def fingers_camera():
     return {"fingers_camera": term(r.camera_fingertips, 0.5, scale=0.025)}
-
-
-def hand_terms():
-    return fingers_camera() | {
-        "fingers_wrist": term(r.wrist_fingertips, 0.5, scale=0.025),
-        "hand_joints": term(r.joint_group, 1, axes="hand", scale=0.2, mean=False),
-    }
 
 
 def body_common():
@@ -159,6 +148,6 @@ RUN_SETTINGS = {
 
 def run_preset(name):
     if name is None:
-        return RunConfig(TaskCfg(ActionCfg("midpoint"), common() | hand_terms()))
+        return RunConfig(PassthroughV1(rewards=common() | fingers_camera() | standing(31, "exp50"), fall_penalty=0))
     algo, evaluation = RUN_SETTINGS.get(name, (AlgoCfg(), EvalCfg()))
     return RunConfig(TASKS[name](), name, algo=replace(algo), eval=replace(evaluation))

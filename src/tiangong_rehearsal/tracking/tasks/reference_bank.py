@@ -9,6 +9,7 @@ from ..asset import DATA, sha
 from ..reference import OFFSETS, read_source, read_span
 from .kinematics import wrist_points
 from ..config.load import legacy_task_cfg
+from ..config.task import DEFAULT_ACTION, ActionCfg
 from ..mdp.manager import RewardManager
 from .state import DT
 
@@ -43,9 +44,9 @@ def pick_records(index, split_name, per_vendor, seed, min_steps):
 class ReferenceMotionBank:
     """A flat device tensor per field, with explicit valid start/end frames for every span."""
 
-    def __init__(self, selection, fk, device, action_mode="legacy", reward_max=None):
+    def __init__(self, selection, fk, device, action_mode=DEFAULT_ACTION, reward_max=None):
         self.device = device
-        self.passthrough = action_mode == "passthrough"
+        self.passthrough = ActionCfg(action_mode).mode == "passthrough"
         if reward_max is None:
             reward_max = RewardManager(legacy_task_cfg({"action_mode": action_mode})).reward_max
         self.reward_max = reward_max
@@ -109,8 +110,7 @@ class ReferenceMotionBank:
                     "cr": cr,
                     "tips": tips,
                 }
-                if action_mode != "legacy":
-                    geom["wrist"] = wrist_points(c, cr, tips, p[:, fk.wrists], R[:, fk.wrists])
+                geom["wrist"] = wrist_points(c, cr, tips, p[:, fk.wrists], R[:, fk.wrists])
                 for k, x in geom.items():
                     arrays[k].append(x)
         self.arr.update({k: torch.cat(v) for k, v in arrays.items()})

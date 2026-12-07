@@ -8,6 +8,7 @@ from pathlib import Path
 from ..config.load import cli_task, load_run_config, run_config_dict
 from ..config.presets import TASKS, run_preset
 from ..config.run import GROUPS, RunConfig
+from ..config.task import ACTION_MODES
 
 PANEL_REPEATS = 16
 
@@ -57,7 +58,7 @@ def parse_args(argv=None) -> RunConfig:
     policy = parser.add_argument_group("SONIC policy and tracking task")
     policy.add_argument(
         "--action-mode",
-        choices=("legacy", "midpoint", "residual", "passthrough", "body"),
+        choices=ACTION_MODES,
         help="body: the policy commands the 29 DEX joints, the neck and Revo2 follow the reference",
     )
     policy.add_argument("--hand-weight", type=float)

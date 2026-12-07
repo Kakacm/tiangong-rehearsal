@@ -6,7 +6,7 @@ from dataclasses import asdict, fields
 from pathlib import Path
 
 from ..mdp import rewards as r
-from .presets import DRIFT_FORMS, TASKS, BodyV2, BodyV3, PassthroughV2, common, fixed_positions, hand_terms
+from .presets import DRIFT_FORMS, TASKS, BodyV2, BodyV3, PassthroughV2, fixed_positions
 from .run import GROUPS, RunConfig
 from .task import ActionCfg, TaskCfg
 from .terms import ObservationCfg, RewTerm, TerminationCfg
@@ -14,24 +14,19 @@ from .terms import ObservationCfg, RewTerm, TerminationCfg
 FUNCTIONS = {f"mdp.rewards.{fn.__name__}": fn for fn in (
     r.body_position, r.body_orientation, r.body_velocity, r.body_angular_velocity, r.root_height, r.root_orientation,
     r.camera_position, r.camera_orientation, r.action_rate, r.joint_limit, r.collision_cost, r.arm_torso_clearance,
-    r.fixed_world_positions, r.camera_fingertips, r.wrist_fingertips, r.wrist_position, r.wrist_orientation,
+    r.fixed_world_positions, r.camera_fingertips, r.wrist_position, r.wrist_orientation,
     r.joint_group, r.foot_slip, r.pelvis_offset, r.root_planar_velocity, r.feet_planted,
 )}
 
 
 def historical_task(mode, profile):
-    if mode in ("body", "passthrough"):
-        if (mode, profile) == ("passthrough", "v3"):
-            raise ValueError("The v3 joint groups cover exactly the 29 body joints")
-        factory = (TASKS | {"passthrough_v2": PassthroughV2}).get(f"{mode}_{profile}")
-        if factory is None:
-            raise ValueError(f"Unknown reward profile {profile}")
-        return factory()
-    if mode not in ("legacy", "midpoint", "residual"):
-        raise ValueError(f"Unknown command interface {mode}")
-    if profile != "v1":
-        raise ValueError("Standing reward profiles need a standing command interface")
-    return TaskCfg(ActionCfg(mode), common(mode == "legacy") | ({} if mode == "legacy" else hand_terms()))
+    ActionCfg(mode)
+    if (mode, profile) == ("passthrough", "v3"):
+        raise ValueError("The v3 joint groups cover exactly the 29 body joints")
+    factory = (TASKS | {"passthrough_v2": PassthroughV2}).get(f"{mode}_{profile}")
+    if factory is None:
+        raise ValueError(f"Unknown reward profile {profile}")
+    return factory()
 
 
 def reward_aliases(task, *, body_position_weight=None, fall_penalty=None, pelvis_drift=None):
@@ -58,7 +53,7 @@ def reward_aliases(task, *, body_position_weight=None, fall_penalty=None, pelvis
 
 
 def legacy_task_cfg(flat):
-    task = historical_task(flat.get("action_mode", "legacy"), flat.get("reward_profile", "v1"))
+    task = historical_task(flat.get("action_mode"), flat.get("reward_profile", "v1"))
     return reward_aliases(task, body_position_weight=flat.get("body_position_weight", 0.0),
                           fall_penalty=flat.get("fall_penalty", 0.0), pelvis_drift=flat.get("pelvis_drift", "exp50"))
 

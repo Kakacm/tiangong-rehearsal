@@ -11,14 +11,6 @@ def visible_mean(error, visible):
     return (weights * error).sum(-1) / weights.sum(-1).clamp_min(1)
 
 
-def token_losses(target, reconstructed, robot_latent, human_latent, cycled):
-    return {
-        "recon": (reconstructed - target).square().mean((-1, -2)),
-        "align": (robot_latent - human_latent).square().mean((-1, -2)),
-        "cycle": (cycled - robot_latent).square().mean((-1, -2)),
-    }
-
-
 def observed_latent_mse(prediction, target, visible, context_dim):
     """Every context coordinate and only observed hand coordinates vote in this sample's MSE."""
     error = (prediction - target).square()

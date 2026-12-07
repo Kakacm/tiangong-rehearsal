@@ -63,7 +63,6 @@ def test_reconstruction_trains_encoder_and_follows_predicted_pelvis(quantized):
 
 def test_neck_and_hands_follow_reference_without_gradient(env):
     task = Task(env, "body")
-    legacy = Task(env, "legacy")
     assert task.action_dim == 29 and task.needs_reference and task.limit_axes == list(range(29))
     a = torch.zeros(2, 29, requires_grad=True)
     target = (env.lo + env.hi) / 2 + 0.3 * (env.hi - env.lo) * torch.rand(2, 43)
@@ -72,7 +71,7 @@ def test_neck_and_hands_follow_reference_without_gradient(env):
     offset[:, :29] = 0.01
     offset[:, 29:] = 5.0
     command = task.command(a, offset, target)
-    body = (legacy.neutral[:29] + 0.01).clamp(env.lo[:29], env.hi[:29])
+    body = (task.neutral[:29] + 0.01).clamp(env.lo[:29], env.hi[:29])
     torch.testing.assert_close(command[:, :29], body.expand(2, -1))
     torch.testing.assert_close(command[:, 29:], target[:, 29:].detach())
     ga, gt = torch.autograd.grad(command.sum(), (a, target), allow_unused=True)

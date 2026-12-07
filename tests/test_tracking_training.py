@@ -5,8 +5,7 @@ import pytest
 import torch
 
 from tiangong_rehearsal.tracking.asset import ASSET
-from tiangong_rehearsal.tracking.config.load import legacy_task_cfg
-from tiangong_rehearsal.tracking.mdp.manager import RewardManager
+from fixtures.make_reward_golden import cpu_env
 from tiangong_rehearsal.tracking.env import DelayQueue
 from tiangong_rehearsal.tracking.models.sonic import features
 from tiangong_rehearsal.tracking.learners.replay_buffer import ReplayBuffer as Replay
@@ -64,25 +63,26 @@ def test_local_state_delta_and_both_encoder_inputs_follow_predicted_rotation():
 
 
 def test_standing_site_xy_changes_neither_shared_reward_nor_termination():
-    task = object.__new__(Task)
-    task.reward_manager = RewardManager(legacy_task_cfg({}))
-    task.env = SimpleNamespace(lo=torch.full((43,),-1.), hi=torch.ones(43))
-    def pose(offset):
-        p = torch.tensor(offset) + torch.tensor([0.,0.,1.])
+    task = Task(cpu_env(), "body")
+    q = task.neutral[None]
+
+    def pose(xy):
+        p = torch.tensor([[*xy, 1.]])
         root = torch.eye(3)[None]
-        z = torch.zeros(1,43)
-        s = state(p[None],root,z[:,:3],z[:,:3],z,z)
-        g = dict(bp=p.expand(1,14,3), br=root.expand(1,14,3,3), c=(p+.2)[None],
-                 cr=root,tips=torch.ones(1,2,2,3),cost=torch.zeros(1))
-        return s,g
-    s,g = pose([0.,0.,0.])
-    bank = {k:v.expand((2,)+v.shape[1:]) for k,v in g.items()}
-    bank.update(root_p=s[:,:3].expand(2,3), root_R=torch.eye(3).expand(2,3,3))
-    args = SimpleNamespace(arr=bank),torch.tensor([0]),torch.zeros(1,43),torch.zeros(1,43)
-    reference = task.reward(s,g,g,*args)
-    s1,g1 = pose([.6,-.4,0.])
-    for x,y in zip(reference,task.reward(s1,g1,g1,*args)):
-        torch.testing.assert_close(x,y)
+        s = state(p, root, p*0, p*0, q, q*0)
+        return s, task.imagined_geom(s)
+
+    s, g = pose([0., 0.])
+    bank = {k: v.expand(2, *v.shape[1:]) for k, v in g.items()}
+    bank.update(root_p=s[:, :3].expand(2, 3), root_R=torch.eye(3).expand(2, 3, 3), q=q.expand(2, 43))
+    a = torch.zeros(1, task.action_dim)
+    args = SimpleNamespace(arr=bank), torch.tensor([0]), a, a
+    with pytest.raises(ValueError):
+        task.reward(s, g, g, *args)
+    reference = task.reward(s, g, g, *args, origin_xy=s[:, :2])
+    s1, g1 = pose([.6, -.4])
+    for x, y in zip(reference, task.reward(s1, g1, g1, *args, origin_xy=s1[:, :2])):
+        torch.testing.assert_close(x, y)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(),reason="GPU kernel regression")

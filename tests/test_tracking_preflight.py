@@ -23,7 +23,7 @@ from tiangong_rehearsal.tracking.tasks.rewards import standing_costs
 def test_named_preset_and_legacy_codec_shape(tmp_path):
     required = ["--method", "ppo", "--out", str(tmp_path)]
     historical = parse_args(required)
-    assert (historical.task.action.mode, historical.algo.hand_weight, historical.task.fall_penalty) == ("midpoint", 100, 0)
+    assert (historical.task.action.mode, historical.algo.hand_weight, historical.task.fall_penalty) == ("passthrough", 100, 0)
     args = parse_args(required + ["--fall-penalty", "2", "--preset", "passthrough_v1"])
     assert (args.algo.context_dim, args.task.action.mode, args.algo.hand_weight, args.algo.hand_geometry) == (
         32,

@@ -8,16 +8,14 @@ from vector_quantize_pytorch import FSQ
 from ...third_party.gear_sonic.trl.modules.base_module import BaseModule
 from ..config.load import load_run_config
 from .hand_features import hand_shapes, retarget_shapes
-from .token_losses import AUX, passthrough_losses, token_losses
+from .token_losses import AUX, passthrough_losses
 
 
-ACT = 43
-PROPRIO = 6 + 3 * ACT
-ROBOT = 2 * ACT + 6
+ROBOT = 2 * 43 + 6
 BODY = 29  # DEX legs, waist and arms; the neck and Revo2 follow their reference directly
 BODY_PROPRIO = 6 + 3 * BODY
 BODY_ROBOT = 2 * BODY + 6
-HUMAN = 10 * 24 + 23 + 6  # leg reference, optical observations and relative root orientation
+HUMAN = 10 * 24 + 137 + 6  # leg reference, optical observations and relative root orientation
 TOKEN_SLOTS = 2
 SLOT_DIM = 32
 HAND_DIM = 16
@@ -86,39 +84,6 @@ class TokenPolicy(nn.Module):
         return (action, losses) if auxiliary else action
 
 
-class Sonic(TokenPolicy):
-    """Original 43-action interfaces used by the legacy, midpoint and residual experiments."""
-
-    def __init__(self, quantized=True, small=False):
-        super().__init__()
-        encoder, controller = _widths(small)
-        self.robot = block(ROBOT, SLOT_DIM, encoder, time_in=HISTORY, time_out=TOKEN_SLOTS)
-        self.human = block(HUMAN, SLOT_DIM, encoder, time_out=TOKEN_SLOTS)
-        self.control = block(64 + HISTORY * PROPRIO, ACT, controller)
-        self.kin = block(SLOT_DIM, ROBOT, encoder, time_in=TOKEN_SLOTS, time_out=HISTORY)
-        self.fsq = self._quantizer()
-        self.quantized = quantized
-        self.action_dim = ACT
-        self.proprio_dim = PROPRIO
-        self.aux_weights = AUX
-
-    def commands(self, ref, root_R, history, branch, auxiliary=False, per_sample=False):
-        target, human_input = features(ref, root_R)
-        robot_latent = self.robot(target.contiguous())
-        human_latent = self.human(human_input)
-        token = self.code(torch.where(branch[..., None, None], human_latent, robot_latent))
-        action = self.control(torch.cat((token.flatten(-2), history.flatten(-2)), -1))
-        losses = {}
-        if auxiliary:
-            reconstructed = self.kin(token.contiguous())
-            human_motion = self.kin(self.code(human_latent).contiguous())
-            cycled = self.robot(human_motion.contiguous())
-            losses = token_losses(target, reconstructed, robot_latent, human_latent, cycled)
-            if not per_sample:
-                losses = {key: value.mean() for key, value in losses.items()}
-        return action, None, losses
-
-
 class HandKinematics(nn.Module):
     """Decode a reference window and the next 20 ms hand targets from the same token."""
 
@@ -158,7 +123,7 @@ class PassthroughSonic(TokenPolicy):
         # Historical checkpoints have 32 encoder outputs even when only the first 16 feed context.
         encoder_dim = context_dim + HAND_DIM if hand_geometry == "landmarks" else SLOT_DIM
         self.robot = block(ROBOT, encoder_dim, encoder, time_in=HISTORY, time_out=TOKEN_SLOTS)
-        self.human = block(240 + 137 + 6, encoder_dim, encoder, time_out=TOKEN_SLOTS)
+        self.human = block(HUMAN, encoder_dim, encoder, time_out=TOKEN_SLOTS)
         self.robot_hand = block(120, HAND_DIM, (192, 192, 128))
         self.human_hand = block(64 if hand_geometry == "landmarks" else 99, HAND_DIM, (256, 256, 192))
         self.kin = HandKinematics(encoder, context_dim)
@@ -240,7 +205,7 @@ def build_policy(mode, quantized, small, hand_weight=100.0, hand_geometry="landm
         return BodySonic(quantized, small)
     if mode == "passthrough":
         return PassthroughSonic(quantized, small, hand_weight, hand_geometry, context_dim)
-    return Sonic(quantized, small)
+    raise ValueError(f"Unsupported action mode {mode!r}")
 
 
 def policy_from_config(config):

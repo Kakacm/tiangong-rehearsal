@@ -6,9 +6,28 @@ import torch
 from fixtures.make_reward_golden import GOLDEN, actor_gradient, cpu_env, transition
 from tiangong_rehearsal.tracking.config.load import legacy_task_cfg, load_run_config
 from tiangong_rehearsal.tracking.config.presets import TASKS
+from tiangong_rehearsal.tracking.config.task import ACTION_MODES
 from tiangong_rehearsal.tracking.tasks.tiangong import TiangongTrackingTask
 
-CASES = torch.load(GOLDEN, map_location="cpu", weights_only=True)
+CASES = {name: case for name, case in torch.load(GOLDEN, map_location="cpu", weights_only=True).items()
+         if case["options"]["action_mode"] in ACTION_MODES}
+
+
+@pytest.mark.parametrize("mode", ["legacy", "midpoint", "residual", None])
+def test_retired_action_mode_is_rejected(mode):
+    from tiangong_rehearsal.tracking.config.load import run_config_dict
+    from tiangong_rehearsal.tracking.runners.config import parse_args
+
+    cfg = {"method": "sm", "out": "x"}
+    with pytest.raises(ValueError):
+        load_run_config(cfg if mode is None else cfg | {"action_mode": mode})
+    resolved = run_config_dict(load_run_config(cfg | {"action_mode": "body"}))
+    resolved["task"]["action"]["mode"] = mode
+    with pytest.raises(ValueError):
+        load_run_config(resolved)
+    if mode is not None:
+        with pytest.raises(SystemExit):
+            parse_args(["--out", "x", "--method", "sm", "--action-mode", mode])
 
 
 @pytest.fixture(scope="module")

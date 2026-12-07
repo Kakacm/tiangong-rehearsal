@@ -5,12 +5,8 @@ import torch
 from ..asset import HAND, HEAD
 
 
-class LegacyAction:
-    mode = "legacy"
-    action_dim = 43
+class StandingAction:
     needs_reference = False
-    wrist_geometry = False
-    standing = False
 
     def __init__(self, env):
         self.env = env
@@ -28,43 +24,11 @@ class LegacyAction:
         self.hand = [names.index(n) for n in HAND]
         self.head_hand = [names.index(n) for n in (*HEAD, *HAND)]
         self.nonhand = [i for i, n in enumerate(names) if n not in HAND]
-        self.limit_axes = self.nonhand
-
-    def command(self, a, offset, reference=None, hand_angles=None):
-        return (self.neutral + self.scale * a + offset).clamp(self.env.lo, self.env.hi)
-
-
-class MidpointAction(LegacyAction):
-    mode = "midpoint"
-    wrist_geometry = True
-
-    def __init__(self, env):
-        super().__init__(env)
+        if self.hand != list(range(31, 43)) or names[29:31] != HEAD:
+            raise ValueError("Expected DEX 29, neck 2, Revo2 12 drive order")
         ix = self.head_hand
         self.neutral[ix] = (env.hi[ix] + env.lo[ix]) * 0.5
         self.scale[ix] = (env.hi[ix] - env.lo[ix]) * 0.5
-
-
-class ResidualAction(MidpointAction):
-    mode = "residual"
-    needs_reference = True
-
-    def command(self, a, offset, reference=None, hand_angles=None):
-        if reference is None:
-            raise ValueError("Residual control requires the next reference angles")
-        target = self.neutral + self.scale * a
-        ix = self.head_hand
-        target[..., ix] = reference[..., ix] + self.scale[ix] * a[..., ix]
-        return (target + offset).clamp(self.env.lo, self.env.hi)
-
-
-class StandingAction(MidpointAction):
-    standing = True
-
-    def __init__(self, env):
-        super().__init__(env)
-        if self.hand != list(range(31, 43)) or env.drives[29:31] != HEAD:
-            raise ValueError("Expected DEX 29, neck 2, Revo2 12 drive order")
         self.limit_axes = list(range(self.action_dim))
 
     def _command(self, a, offset, other):
@@ -95,4 +59,4 @@ class PassthroughAction(StandingAction):
         return self._command(a, offset, hand_angles)
 
 
-ACTIONS = {cls.mode: cls for cls in (LegacyAction, MidpointAction, ResidualAction, PassthroughAction, BodyAction)}
+ACTIONS = {cls.mode: cls for cls in (PassthroughAction, BodyAction)}

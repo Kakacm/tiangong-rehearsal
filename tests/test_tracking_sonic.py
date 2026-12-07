@@ -2,15 +2,17 @@ import torch
 from vector_quantize_pytorch import FSQ
 from torch.nn import functional as F
 
-from tiangong_rehearsal.tracking.models.sonic import ACT, HUMAN, PROPRIO, ROBOT, Sonic, features
-from tiangong_rehearsal.tracking.models.token_losses import AUX
+from tiangong_rehearsal.tracking.models.sonic import HUMAN, ROBOT, PassthroughSonic, features
 
 
 def fixture(n):
-    q=torch.zeros((n,10,ACT))
+    q=torch.zeros((n,10,43))
     q[:,:,1]=torch.arange(10.)
-    ref=dict(q=q,qd=q+2,root_R=torch.eye(3).expand(n,10,3,3),human=torch.zeros(n,23))
-    return ref,torch.eye(3).repeat(n,1,1),torch.randn(n,10,PROPRIO),torch.arange(n)%2==1
+    ref=dict(q=q,qd=q+2,root_R=torch.eye(3).expand(n,10,3,3),human=torch.zeros(n,137),
+             next_hand=torch.zeros(n,12),window_visible=torch.ones(n,10,2,dtype=torch.bool),
+             next_visible=torch.ones(n,2,dtype=torch.bool))
+    ref["human"][:,-2:]=1
+    return ref,torch.eye(3).repeat(n,1,1),torch.randn(n,10,PassthroughSonic.proprio_dim),torch.arange(n)%2==1
 
 
 def test_temporal_layout_relative_root_and_both_decoders():
@@ -21,12 +23,12 @@ def test_temporal_layout_relative_root_and_both_decoders():
     assert x.shape==(4,10,ROBOT) and y.shape==(4,HUMAN)
     torch.testing.assert_close(x[0,:,1],torch.arange(10.))
     torch.testing.assert_close(y[0,:240].reshape(10,24)[:,13],torch.arange(10.)+2)
-    p=Sonic(small=True)
+    p=PassthroughSonic(quantized=True,small=True)
     z=p.robot(x.contiguous())
     assert z.shape==(4,2,32) and p.kin(z.contiguous()).shape==x.shape
     a,loss=p.actor(ref,r,h,branch,auxiliary=True)
-    assert a.shape==(4,43)
-    (a.square().mean()+sum(AUX[k]*v for k,v in loss.items())).backward()
+    assert a.shape==(4,31)
+    (a.square().mean()+sum(p.aux_weights[k]*v for k,v in loss.items())).backward()
     for params in (p.robot.parameters(),p.human.parameters(),p.control.parameters(),p.kin.parameters()):
         params=list(params)
         assert all(t.grad is not None and t.grad.isfinite().all() for t in params)
@@ -35,7 +37,7 @@ def test_temporal_layout_relative_root_and_both_decoders():
 
 
 def test_released_fsq_matches_each_vector_and_gradient():
-    p=Sonic(small=True)
+    p=PassthroughSonic(quantized=True,small=True)
     x=torch.linspace(-5.,5.,4*2*32).reshape(4,2,32).requires_grad_()
     actual=p.code(x)
     # A four-dimensional group has a representable index; compare official FSQ.forward directly.
@@ -51,8 +53,8 @@ def test_released_fsq_matches_each_vector_and_gradient():
 
 def test_official_mlp_forward_and_continuous_parameter_count():
     torch.manual_seed(512)
-    policy=Sonic(small=True)
-    continuous=Sonic(quantized=False,small=True)
+    policy=PassthroughSonic(quantized=True,small=True)
+    continuous=PassthroughSonic(quantized=False,small=True)
     assert sum(p.numel() for p in policy.parameters())==sum(p.numel() for p in continuous.parameters())
     ref,r,h,_=fixture(3)
     x,_=features(ref,r)

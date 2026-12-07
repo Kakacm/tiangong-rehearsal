@@ -76,7 +76,7 @@ def test_span_rows_score_only_supported_steps_and_trace_drift_each_second():
 
 
 def test_run_config_fills_fields_added_after_training():
-    setup = {"config": {"method": "sm", "out": "x", "codec_splits": None, "eval_panel": None, "data_seed": 7}}
+    setup = {"config": {"action_mode": "body", "method": "sm", "out": "x", "codec_splits": None, "eval_panel": None, "data_seed": 7}}
     config = corpus.run_config(setup)
     assert config.data.data_seed == 7 and config.eval.long_eval_steps == 0
-    assert config.task.action.mode == "legacy" and config.task.terminations.drift_limit is None
+    assert config.task.action.mode == "body" and config.task.terminations.drift_limit is None

@@ -100,11 +100,6 @@ def camera_fingertips(ctx, scale, kind="gaussian", per_hand=False):
     return match(ctx.tip_error_sq, scale, kind).mean((-1, -2))
 
 
-def wrist_fingertips(ctx, scale):
-    delta = ctx.now["wrist"] - ctx.ref["wrist"][ctx.next_frame]
-    return match(delta.square().sum(-1), scale).mean((-1, -2))
-
-
 def wrist_position(ctx, scale):
     return match(ctx.wrist_errors[0], scale).mean(-1)
 
@@ -115,7 +110,7 @@ def wrist_orientation(ctx, scale):
 
 
 def joint_group(ctx, axes, scale, kind="gaussian", mean=True):
-    indices = ctx.task.hand if axes == "hand" else slice(*axes)
+    indices = slice(*axes)
     error = (ctx.split.joint_pos[..., indices] - ctx.target_joints[..., indices]).square()
     return match(error.mean(-1) if mean else error.sum(-1), scale, kind)
 

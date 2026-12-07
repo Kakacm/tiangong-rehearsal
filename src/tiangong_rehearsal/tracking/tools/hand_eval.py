@@ -50,7 +50,9 @@ def replay(task, bank, policy, tiles, seed, direct, continuous=False):
     lanes = torch.arange(e.count, device=dev)
     clip, offset, lengths = torch.tensor(tiles, device=dev).T
     ix = lanes % k
-    human = (lanes >= k) & (lanes < 2*k)
+    branches = len(policy.encoders)
+    active_lanes = branches*k
+    human = (lanes >= k) & (lanes < active_lanes)
     f = (bank.starts[clip] + offset)[ix]
     end = f + lengths[ix]
     g = torch.Generator(device=dev).manual_seed(seed)
@@ -66,14 +68,14 @@ def replay(task, bank, policy, tiles, seed, direct, continuous=False):
     wrist = [10, 13]  # left/right wrist_roll in the tracked 14-point list
     for step in range(max(t[2] for t in tiles)):
         active = alive & (f < end)
-        if continuous and step%32==0 and not active[:2*k].any():
+        if continuous and step%32==0 and not active[:active_lanes].any():
             break
         next_f = torch.minimum(f+1, end)
         ref=bank.window(f)
         a,decoded,_ = policy.commands(ref,split(s)[1],hist,human)
         b = bank.arr
         refq = b["q"][next_f]
-        cmd = task.command(a,0.,refq if task.action_mode=="residual" else None,decoded)
+        cmd = task.command(a,0.,refq if task.needs_reference else None,decoded)
         if direct:
             if task.action_mode=="passthrough":raise ValueError("Passthrough evaluation must use decoded hand commands")
             cmd[:, hand] = refq[:, hand]
@@ -92,7 +94,8 @@ def replay(task, bank, policy, tiles, seed, direct, continuous=False):
         bodyref = anchor[:, None] + matvec(yaw[:, None], b["bp"][next_f] - rp[:, None])
         u, v = cr[..., 2], b["cr"][next_f][..., 2]
         norm = torch.linalg.vector_norm
-        stop = ((p[:, 2]-rp[:, 2]).abs() > .25) | ((R[:, 2, 2]-rr[:, 2, 2]).abs() > .8)
+        stop = ((p[:, 2]-rp[:, 2]).abs() > task.cfg.terminations.height_limit) | (
+            (R[:, 2, 2]-rr[:, 2, 2]).abs() > task.cfg.terminations.tilt_limit)
         values = dict(alive=active, fall=stop & active, visible=b["human"][next_f, -2:].bool(),
                       camera_mm=1000*norm(tips-b["tips"][next_f], dim=-1),
                       wrist_mm=1000*norm(wr-wr_ref, dim=-1), q=q[:,hand], qref=refq[:,hand],
@@ -102,7 +105,7 @@ def replay(task, bank, policy, tiles, seed, direct, continuous=False):
         if decoded is not None:
             values.update(decoded=decoded,visible_now=ref["human"][:,-2:].bool())
         for name, value in values.items():
-            fields.setdefault(name, []).append(value[:2*k].reshape(2, k, *value.shape[1:]).clone())
+            fields.setdefault(name, []).append(value[:active_lanes].reshape(branches, k, *value.shape[1:]).clone())
         alive = alive & ~stop
         f = next_f
         hist = history_step(hist, proprio(s, a, task.neutral))
@@ -146,19 +149,20 @@ def run(args):
     cfg_sim = physics_config(dev)
     args.out.mkdir(parents=True, exist_ok=True)
     per = len(selection) if fixed else args.batch
-    n = max(32,2*per) if fixed else 2*per
     with launch_simulation(cfg_sim, {"device":dev}):
+        policy = policy_from_config(cfg).to(dev)
+        evaluated = len(policy.encoders)*per
+        n = max(32, evaluated) if fixed else evaluated
         env = TrackingEnv(cfg_sim, n, seed=cfg.algo.seed)
         if env.meta["xml_sha256"] != setup["asset"]:
             raise ValueError("Evaluation asset fingerprint mismatch")
         mode = cfg.task.action.mode
         task = TrackingTask(env, cfg.task)
         bank = ReferenceMotionBank(selection, task.fk, dev, mode, task.reward_max)
-        DomainRandomization(env, 2*per, cfg.algo.seed+13)
-        policy = policy_from_config(cfg).to(dev)
+        DomainRandomization(env, evaluated, cfg.algo.seed+13)
         policy.load_state_dict(torch.load(ckpt,map_location=dev,weights_only=True)["policy"])
         policy.eval()
-        if args.variants is None:args.variants=["policy"] if mode=="passthrough" else ["policy","direct"]
+        if args.variants is None:args.variants=["policy"]
         batches = []
         j=0
         for group in groups:
@@ -173,7 +177,7 @@ def run(args):
             j+=len(group)
             print(args.part,j,sum(len(g) for g in groups),flush=True)
         atomic_json(args.out/f"{args.cohort}-{args.part:02d}.json",
-                    dict(checkpoint=digest,action_mode=mode,hand_names=HAND,asset=setup["asset"],parts=args.parts,
+                    dict(checkpoint=digest,action_mode=mode,encoders=policy.encoders,hand_names=HAND,asset=setup["asset"],parts=args.parts,
                          horizon=args.horizon,variants=args.variants,manifest=bank.manifest,batches=batches))
 
 

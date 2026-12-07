@@ -5,7 +5,7 @@ import torch
 import warp as wp
 
 from ..config.load import legacy_task_cfg
-from ..config.task import TaskCfg
+from ..config.task import DEFAULT_ACTION, TaskCfg
 from ..mdp.actions import ACTIONS
 from ..mdp.context import RewardContext
 from ..mdp.manager import RewardManager
@@ -33,6 +33,7 @@ class TrackingTask:
         if not isinstance(cfg, TaskCfg):
             if cfg is not None:
                 options["action_mode"] = cfg
+            options.setdefault("action_mode", DEFAULT_ACTION)
             cfg = legacy_task_cfg(options)
         elif options:
             raise TypeError("Pass either a TaskCfg or historical task options")
@@ -55,8 +56,7 @@ class TrackingTask:
         )
         self.position_links = [self.fk.body_indices.index(m.body(n).id) for n in links]
         names = env.drives
-        if self.action.standing:
-            self.sole = sole_corners(self.fk)
+        self.sole = sole_corners(self.fk)
         self.mj_driver = []
         self.mj_mul = []
         for i in range(1, m.njnt):
@@ -167,11 +167,9 @@ class TrackingTask:
         }
         geom["clearance"] = self.proxy.distance(p, R)
         geom["cost"] = geom["clearance"].clamp_max(0).square()
-        if self.action.wrist_geometry:
-            geom["wrist"] = wrist_points(c, cr, tips, p[..., self.fk.wrists, :], R[..., self.fk.wrists, :, :])
-        if self.action.standing:
-            feet = [3, 6]
-            geom["sole"] = geom["bp"][..., feet, :].unsqueeze(-2) + self.sole @ geom["br"][..., feet, :, :].mT
+        geom["wrist"] = wrist_points(c, cr, tips, p[..., self.fk.wrists, :], R[..., self.fk.wrists, :, :])
+        feet = [3, 6]
+        geom["sole"] = geom["bp"][..., feet, :].unsqueeze(-2) + self.sole @ geom["br"][..., feet, :, :].mT
         return geom
 
     def imagined_geom(self, s):

@@ -4,9 +4,17 @@ from math import isfinite
 from .terms import ObservationCfg, RewTerm, TerminationCfg
 
 
+ACTION_MODES = ("passthrough", "body")
+DEFAULT_ACTION = "passthrough"
+
+
 @dataclass
 class ActionCfg:
-    mode: str = "legacy"
+    mode: str = DEFAULT_ACTION
+
+    def __post_init__(self):
+        if self.mode not in ACTION_MODES:
+            raise ValueError(f"Unsupported action mode {self.mode!r}. Choose passthrough or body.")
 
 
 @dataclass(eq=False)

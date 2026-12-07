@@ -17,10 +17,10 @@ python_bin=.venv/bin/python
 import hashlib, json, math, sys
 from pathlib import Path
 
-from tiangong_rehearsal.tracking.runners.config import PRESETS
+from tiangong_rehearsal.tracking.config.presets import run_preset
 
 check, weights, splits = map(Path, sys.argv[1:4])
-preset = PRESETS[sys.argv[4]]
+preset = run_preset(sys.argv[4]).algo
 data = json.loads(check.read_bytes())
 split = json.loads(splits.read_bytes())
 gate = data["check"]["gate"]
@@ -33,7 +33,7 @@ for path, key in ((weights,"weights_sha256"), (splits,"cache_sha256")):
 reserved = {s for s,g in zip(split["sources"],split["groups"]) if g == 2}
 if not reserved or set(data["source_ids"]) != reserved:
     sys.exit("Confirmation source IDs differ from split manifest")
-if any(data.get(key) != preset[key] for key in ("context_dim", "hand_geometry", "hand_weight")):
+if any(data.get(key) != getattr(preset, key) for key in ("context_dim", "hand_geometry", "hand_weight")):
     sys.exit("Confirmed hand codec differs from the training preset")
 PY
 init=(--codec "$weights")

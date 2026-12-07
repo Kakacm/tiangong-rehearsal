@@ -20,7 +20,6 @@ CASES = {
     "body_v3": STANDING | dict(action_mode="body", reward_profile="v3", pelvis_drift="exp150"),
     "passthrough_v1": dict(action_mode="passthrough", **STANDING),
     "passthrough_v2": dict(action_mode="passthrough", reward_profile="v2"),
-    **{mode: dict(action_mode=mode) for mode in ("legacy", "midpoint", "residual")},
 }
 GOLDEN = Path(__file__).with_name("reward_golden.pt")
 
