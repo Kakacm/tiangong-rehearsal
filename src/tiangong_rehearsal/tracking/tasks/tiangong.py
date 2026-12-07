@@ -4,9 +4,9 @@ import numpy as np
 import torch
 import warp as wp
 
-from ..asset import HAND, HEAD
 from ..config.load import legacy_task_cfg
 from ..config.task import TaskCfg
+from ..mdp.actions import ACTIONS
 from ..mdp.manager import RewardManager
 from .kinematics import CollisionProxy, Kinematics, mesh_points, wrist_points
 from .rewards import imagined_actor_reward, tracking_reward
@@ -36,7 +36,7 @@ class TiangongTrackingTask:
         elif options:
             raise TypeError("Pass either a TaskCfg or historical task options")
         self.cfg = cfg
-        self.action_mode = action_mode = cfg.action.mode
+        self.action = ACTIONS[cfg.action.mode](env)
         self.reward_manager = RewardManager(cfg)
         self.env = env
         self.device = env.device
@@ -54,40 +54,8 @@ class TiangongTrackingTask:
         )
         self.position_links = [self.fk.body_indices.index(m.body(n).id) for n in links]
         names = env.drives
-        # DEX supermimic/robot.py DEFAULT_JOINT_POS.
-        nominal = {
-            "hip_pitch": -0.312,
-            "knee_pitch": 0.669,
-            "ankle_pitch": -0.363,
-            "elbow_pitch": -0.6,
-            "shoulder_pitch": 0.2,
-        }
-        shoulder_roll = {"shoulder_roll_l_joint": 0.2, "shoulder_roll_r_joint": -0.2}
-        self.neutral = torch.tensor(
-            [shoulder_roll.get(n, nominal.get(n[:-8], 0.0)) for n in names], device=self.device
-        ).clamp(env.lo, env.hi)
-        self.scale = torch.tensor(
-            [
-                0.25 * env.meta["parameters"][n]["effort_limit_sim"] / env.meta["parameters"][n]["stiffness"]
-                for n in names
-            ],
-            device=self.device,
-        )
-        self.hand = [names.index(n) for n in HAND]
-        self.head_hand = [names.index(n) for n in (*HEAD, *HAND)]
-        self.nonhand = [i for i, n in enumerate(names) if n not in HAND]
-        self.action_dim = {"passthrough": 31, "body": 29}.get(action_mode, 43)
-        # Axes whose soft limits the policy is charged for; reference-driven axes are excluded.
-        self.limit_axes = list(range(29)) if action_mode == "body" else self.nonhand
-        self.needs_reference = action_mode in ("residual", "body")
-        if action_mode in ("passthrough", "body"):
-            if self.hand != list(range(31, 43)) or names[29:31] != HEAD:
-                raise ValueError("Expected DEX 29, neck 2, Revo2 12 drive order")
+        if self.action.standing:
             self.sole = sole_corners(self.fk)
-        if action_mode != "legacy":
-            ix = self.head_hand
-            self.neutral[ix] = (env.hi[ix] + env.lo[ix]) * 0.5
-            self.scale[ix] = (env.hi[ix] - env.lo[ix]) * 0.5
         self.mj_driver = []
         self.mj_mul = []
         for i in range(1, m.njnt):
@@ -100,6 +68,46 @@ class TiangongTrackingTask:
         self.rb = torch.tensor(
             [env.rb_names.index(m.body(i).name) if i else 0 for i in range(m.nbody)], device=self.device
         )
+
+    @property
+    def action_mode(self):
+        return self.action.mode
+
+    @property
+    def action_dim(self):
+        return self.action.action_dim
+
+    @property
+    def needs_reference(self):
+        return self.action.needs_reference
+
+    @property
+    def neutral(self):
+        return self.action.neutral
+
+    @property
+    def scale(self):
+        return self.action.scale
+
+    @property
+    def limit_axes(self):
+        return self.action.limit_axes
+
+    @property
+    def hand(self):
+        return self.action.hand
+
+    @property
+    def head_hand(self):
+        return self.action.head_hand
+
+    @property
+    def nonhand(self):
+        return self.action.nonhand
+
+    @property
+    def command(self):
+        return self.action.command
 
     @property
     def reward_max(self):
@@ -133,27 +141,6 @@ class TiangongTrackingTask:
         x = wp.to_torch(e.manager.get_state_0().body_q).view(e.count, -1, 7)[:, self.rb]
         return x[:, :, :3], rot.quat_to_mat(x[:, :, [6, 3, 4, 5]])
 
-    def command(self, a, offset, reference=None, hand_angles=None):
-        if self.action_mode == "body":
-            if a.shape[-1] != 29 or reference is None:
-                raise ValueError("Need 29 body actions and the next reference for the neck and Revo2")
-            body_offset = offset[..., :29] if torch.is_tensor(offset) and offset.ndim else offset
-            body = self.neutral[:29] + self.scale[:29] * a + body_offset
-            return torch.cat((body, reference[..., 29:].detach()), -1).clamp(self.env.lo, self.env.hi)
-        if self.action_mode == "passthrough":
-            if a.shape[-1] != 31 or hand_angles is None or hand_angles.shape != (*a.shape[:-1], 12):
-                raise ValueError("Need 31 policy actions and 12 angles decoded from the same token")
-            body_offset = offset[..., :31] if torch.is_tensor(offset) and offset.ndim else offset
-            body = self.neutral[:31] + self.scale[:31] * a + body_offset
-            return torch.cat((body, hand_angles.detach()), -1).clamp(self.env.lo, self.env.hi)
-        target = self.neutral + self.scale * a
-        if self.action_mode == "residual":
-            if reference is None:
-                raise ValueError("Residual control requires the next reference angles")
-            ix = self.head_hand
-            target[..., ix] = reference[..., ix] + self.scale[ix] * a[..., ix]
-        return (target + offset).clamp(self.env.lo, self.env.hi)
-
     def reset_pose(self, bank, f, ids):
         q, vel = bank.arr["q"][f], bank.arr["qd"][f]
         pose = torch.cat(
@@ -179,9 +166,9 @@ class TiangongTrackingTask:
         }
         geom["clearance"] = self.proxy.distance(p, R)
         geom["cost"] = geom["clearance"].clamp_max(0).square()
-        if self.action_mode != "legacy":
+        if self.action.wrist_geometry:
             geom["wrist"] = wrist_points(c, cr, tips, p[..., self.fk.wrists, :], R[..., self.fk.wrists, :, :])
-        if self.action_mode in ("passthrough", "body"):
+        if self.action.standing:
             feet = [3, 6]
             geom["sole"] = geom["bp"][..., feet, :].unsqueeze(-2) + self.sole @ geom["br"][..., feet, :, :].mT
         return geom

@@ -25,10 +25,16 @@ def test_tracking_parity(name, env):
     case = CASES[name]
     task = TiangongTrackingTask(env, **case["options"])
     assert task.reward_manager.reward_max == case["reward_max"]
+    for attr in ("action_dim", "limit_axes", "needs_reference"):
+        assert getattr(task.action, attr) == getattr(task, attr) == case[attr]
+    for attr in ("neutral", "scale"):
+        assert getattr(task, attr) is getattr(task.action, attr)
+        close(getattr(task.action, attr), case[attr])
     assert task.critic_offset == case["critic_offset"]
     for sample, expected in case["samples"]:
         actual = transition(task, sample)
         assert torch.equal(actual["fall"], expected["fall"])
+        close(actual["command"], expected["command"])
         close(actual["reward"], expected["reward"])
         close(actual["alive"], expected["alive"])
         assert list(actual["terms"]) == list(expected["terms"])
