@@ -10,16 +10,14 @@ import json
 import os
 import subprocess
 import sys
-from dataclasses import fields
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import torch
 
 from .asset import sha
 from .reference import OUT, atomic_json
-from .runners.config import RunConfig
+from .config.load import load_run_config
 from .tasks.reference_bank import select_reference_spans
 
 METRICS = (
@@ -75,12 +73,14 @@ def select_checkpoint(run, name=None):
 
 def run_config(setup, codec_splits=None, eval_panel=None):
     """The run's configuration with current defaults for fields added after it was trained."""
-    values = {field.name: field.default for field in fields(RunConfig)} | setup["config"]
-    for key, override in (("codec_splits", codec_splits), ("eval_panel", eval_panel)):
-        values[key] = override or (Path(values[key]) if values[key] else None)
-    if values["eval_panel"] and sha(values["eval_panel"]) != setup.get("eval_panel_sha256"):
+    cfg = load_run_config(setup)
+    if codec_splits is not None:
+        cfg.codec_splits = codec_splits
+    if eval_panel is not None:
+        cfg.eval_panel = eval_panel
+    if cfg.eval_panel and sha(cfg.eval_panel) != setup.get("eval_panel_sha256"):
         raise ValueError("Evaluation panel differs from the one used in training")
-    return SimpleNamespace(**values)
+    return cfg
 
 
 def source_roles(index, config, digest):
@@ -236,35 +236,34 @@ def worker(plan_path, shard, part):
     from .models.sonic import policy_from_config
     from .tasks.domain_randomization import DomainRandomization
     from .tasks.reference_bank import ReferenceMotionBank
-    from .tasks.rewards import reward_options
     from .tasks.tiangong import TiangongTrackingTask
 
     plan = json.loads(plan_path.read_bytes())
     setup = json.loads((Path(plan["run"]) / "setup.json").read_bytes())
-    cfg = setup["config"]
+    cfg = load_run_config(setup)
     index_path = OUT / "index.json"
     if sha(index_path) != setup["index_sha256"]:
         raise ValueError("Local reference index differs from the run's")
     records = json.loads(index_path.read_bytes())["records"]
     rows = plan["spans"][shard :: plan["shards"]]
-    torch.manual_seed(cfg["seed"])
+    torch.manual_seed(cfg.seed)
     torch.set_num_threads(2)
     torch.set_float32_matmul_precision("high")
     device = "cuda:0"
     sim = physics_config(device)
     summaries, traces, frames, frame_roles = [], [], [], []
     with launch_simulation(sim, {"device": device}):
-        env = TrackingEnv(sim, plan["envs"], seed=cfg["seed"])
+        env = TrackingEnv(sim, plan["envs"], seed=cfg.seed)
         if env.meta["xml_sha256"] != setup["asset"]:
             raise ValueError("Physical asset fingerprint mismatch")
-        task = TiangongTrackingTask(env, cfg["action_mode"], **reward_options(cfg))
-        DomainRandomization(env, env.count, cfg["seed"] + 13)
+        task = TiangongTrackingTask(env, cfg.task)
+        DomainRandomization(env, env.count, cfg.seed + 13)
         policy = policy_from_config(cfg).to(device)
         checkpoint = Path(plan["checkpoint"])
         if sha(checkpoint) != plan["checkpoint_sha256"]:
             raise ValueError("Checkpoint changed after selection")
         policy.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True)["policy"])
-        generator = torch.Generator(device=device).manual_seed(cfg["data_seed"] + 2 + shard)
+        generator = torch.Generator(device=device).manual_seed(cfg.data_seed + 2 + shard)
         for begin in range(0, len(rows), plan["envs"]):
             batch = sorted(rows[begin : begin + plan["envs"]])
             selection = [(records[i], records[i]["spans"][j]) for i, j, _ in batch]

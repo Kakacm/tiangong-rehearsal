@@ -6,6 +6,7 @@ from torch import nn
 from vector_quantize_pytorch import FSQ
 
 from ...third_party.gear_sonic.trl.modules.base_module import BaseModule
+from ..config.load import load_run_config
 from .hand_features import hand_shapes, retarget_shapes
 from .token_losses import AUX, passthrough_losses, token_losses
 
@@ -244,11 +245,7 @@ def build_policy(mode, quantized, small, hand_weight=100.0, hand_geometry="landm
 
 def policy_from_config(config):
     """Resolve saved and current run settings through the same checkpoint-compatible factory."""
+    cfg = load_run_config(config)
     return build_policy(
-        config.get("action_mode", "legacy"),
-        config["fsq"],
-        not config["full_width"],
-        config.get("hand_weight", 100.0),
-        config.get("hand_geometry", "landmarks"),
-        config.get("context_dim", 16),
+        cfg.task.action.mode, cfg.fsq, not cfg.full_width, cfg.hand_weight, cfg.hand_geometry, cfg.context_dim
     )

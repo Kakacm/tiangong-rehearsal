@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from ..config.load import legacy_task_cfg
+
 
 @dataclass
 class RunConfig:
@@ -55,6 +57,11 @@ class RunConfig:
     wandb_entity: str | None = None
     wandb_group: str | None = None
     wandb_name: str | None = None
+
+
+    @property
+    def task(self):
+        return legacy_task_cfg(vars(self))
 
 
 PANEL_REPEATS = 16

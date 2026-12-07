@@ -32,7 +32,7 @@ from ..reference import atomic_json
 from ..sources import PACKAGE, package_sources
 from ..tasks.domain_randomization import DomainRandomization
 from ..tasks.reference_bank import ReferenceMotionBank, select_reference_spans
-from ..tasks.rewards import reward_options
+from ..config.load import load_run_config
 from ..tasks.tiangong import TiangongTrackingTask
 from .checkpoints import load_warm_start, save_checkpoint, verify_restored
 from .collection import PhysicalCollector
@@ -45,11 +45,11 @@ class TrackingRunner:
     """One physical environment and reference bank per rank. Both methods use the same evaluator."""
 
     def __init__(self, config, env, output, rank, workers, stream_seed, index_digest, spans, warm_start):
-        self.config = config
+        self.config = config = load_run_config(config)
         self.rank = rank
         self.workers = workers
         self.out = output
-        self.task = TiangongTrackingTask(env, config.action_mode, **reward_options(vars(config)))
+        self.task = TiangongTrackingTask(env, config.task)
         weights, parent, source = warm_start
         training, held, long_held = spans
         self.long_heldout = [
@@ -73,7 +73,7 @@ class TrackingRunner:
         if self.nominal >= env.count:
             raise ValueError("Need at least one randomized training lane")
         self.domain = DomainRandomization(env, self.nominal, stream_seed + 13)
-        self.policy = policy_from_config(vars(config)).to(env.device)
+        self.policy = policy_from_config(config).to(env.device)
         codec_digest = self._initialize_policy(weights, parent)
         broadcast_parameters(self.policy)
         self.initial_hash = weight_hash(self.policy)

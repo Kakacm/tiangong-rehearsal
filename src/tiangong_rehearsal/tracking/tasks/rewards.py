@@ -7,28 +7,6 @@ from ..mdp.rewards import aligned_body_positions as aligned_body_positions, drif
 from ..mdp.terminations import fall_margins as fall_margins
 
 
-def reward_options(config):
-    """Evaluate historical runs with their original 50 mm exponential standing cost."""
-    return dict(
-        body_position_weight=config.get("body_position_weight", 0.0),
-        fall_penalty=config.get("fall_penalty", 0.0),
-        pelvis_drift=config.get("pelvis_drift", "exp50"),
-        reward_profile=config.get("reward_profile", "v1"),
-    )
-
-
-REWARD_PROFILES = ("v1", "v2", "v3")
-PROFILE_CEILING = {"v1": 0.0, "v2": 1.0, "v3": 3.0}
-
-
-def reward_ceiling(action_mode):
-    if action_mode == "passthrough":
-        return 9.5
-    if action_mode == "body":
-        return 9.0
-    return 7 if action_mode == "legacy" else 8
-
-
 def standing_costs(now, previous, pelvis, origin, floor, drift_profile="exp50"):
     slip = slip_rate(now, previous, floor, 0.1, 0.010, 0.002)
     offset_sq = (pelvis[..., :2] - origin).square().sum(-1)

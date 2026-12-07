@@ -8,7 +8,8 @@ import torch
 from ..asset import DATA, sha
 from ..reference import OFFSETS, read_source, read_span
 from .kinematics import wrist_points
-from .rewards import reward_ceiling
+from ..config.load import legacy_task_cfg
+from ..mdp.manager import RewardManager
 from .state import DT
 
 
@@ -45,7 +46,9 @@ class ReferenceMotionBank:
     def __init__(self, selection, fk, device, action_mode="legacy", reward_max=None):
         self.device = device
         self.passthrough = action_mode == "passthrough"
-        self.reward_max = reward_ceiling(action_mode) if reward_max is None else reward_max
+        if reward_max is None:
+            reward_max = RewardManager(legacy_task_cfg({"action_mode": action_mode})).reward_max
+        self.reward_max = reward_max
 
         def on_device(values):
             return torch.as_tensor(values, device=device)

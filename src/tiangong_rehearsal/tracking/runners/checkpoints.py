@@ -6,6 +6,7 @@ import os
 import torch
 
 from ..asset import sha
+from ..config.load import load_run_config
 
 
 def warm_start(path, expected_sha):
@@ -50,10 +51,11 @@ def load_warm_start(config, index_digest):
     weights, parent, receipt = warm_start(config.warm_start, config.warm_start_sha256)
     if receipt["iteration"] >= config.iterations:
         raise ValueError("--iterations is the cumulative budget and must exceed the saved iteration")
+    saved = load_run_config(parent)
     for key in ("action_mode", "fsq", "full_width", "wm_width", "hand_geometry"):
-        if parent["config"].get(key) != getattr(config, key):
+        if getattr(saved, key) != getattr(config, key):
             raise ValueError(f"Warm-start model configuration differs for {key}")
-    if config.action_mode == "passthrough" and parent["config"].get("context_dim", 16) != config.context_dim:
+    if config.action_mode == "passthrough" and saved.context_dim != config.context_dim:
         raise ValueError("Warm-start context_dim differs; a full controller must use its saved token layout")
     if parent["index_sha256"] != index_digest:
         raise ValueError("Warm-start reference index differs")

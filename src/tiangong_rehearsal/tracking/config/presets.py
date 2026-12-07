@@ -1,7 +1,10 @@
 """Ordered tracking terms. Their order also fixes floating-point reward accumulation."""
 
+from dataclasses import dataclass, field
+
 from ..mdp import rewards as r
-from .terms import RewTerm
+from .task import ActionCfg, TaskCfg
+from .terms import ObservationCfg, RewTerm, TerminationCfg
 
 DRIFT_FORMS = {
     "exp50": dict(form="exp", scale=0.05),
@@ -85,20 +88,60 @@ def planted():
     }
 
 
-def reward_terms(mode, profile, drift, position_weight):
-    terms = common(mode == "legacy") | fixed_positions(position_weight)
-    if mode in ("midpoint", "residual", "passthrough"):
-        terms["fingers_camera"] = term(r.camera_fingertips, 0.5, scale=0.025)
-    if mode in ("midpoint", "residual"):
-        terms["fingers_wrist"] = term(r.wrist_fingertips, 0.5, scale=0.025)
-        terms["hand_joints"] = term(r.joint_group, 1, axes="hand", scale=0.2, mean=False)
-    if mode in ("body", "passthrough"):
-        n = 29 if mode == "body" else 31
-        terms.update(standing(n, drift))
-        if profile != "v1":
-            terms.update(coarse_standing(n))
-            if profile == "v3":
-                del terms["upper_joints"], terms["upper_joints_coarse"]
-                terms.update(limbs())
-            terms.update(planted())
-    return terms
+def fingers_camera():
+    return {"fingers_camera": term(r.camera_fingertips, 0.5, scale=0.025)}
+
+
+def hand_terms():
+    return fingers_camera() | {
+        "fingers_wrist": term(r.wrist_fingertips, 0.5, scale=0.025),
+        "hand_joints": term(r.joint_group, 1, axes="hand", scale=0.2, mean=False),
+    }
+
+
+def body_common():
+    return common() | fixed_positions(1)
+
+
+def standing_v2(n):
+    return standing(n, "exp150") | coarse_standing(n)
+
+
+def standing_v3():
+    terms = standing_v2(29)
+    del terms["upper_joints"], terms["upper_joints_coarse"]
+    return terms | limbs()
+
+
+@dataclass
+class BodyV1(TaskCfg):
+    action: ActionCfg = field(default_factory=lambda: ActionCfg("body"))
+    rewards: dict = field(default_factory=lambda: body_common() | standing(29, "pseudo_huber100"))
+    fall_penalty: float = 1.0
+
+
+@dataclass
+class BodyV2(BodyV1):
+    rewards: dict = field(default_factory=lambda: body_common() | standing_v2(29) | planted())
+    terminations: TerminationCfg = field(default_factory=lambda: TerminationCfg(drift_limit=0.5))
+    observations: ObservationCfg = field(default_factory=lambda: ObservationCfg(critic_reset_offset=True))
+
+
+@dataclass
+class BodyV3(BodyV2):
+    rewards: dict = field(default_factory=lambda: body_common() | standing_v3() | planted())
+
+
+@dataclass
+class PassthroughV1(BodyV1):
+    action: ActionCfg = field(default_factory=lambda: ActionCfg("passthrough"))
+    rewards: dict = field(default_factory=lambda: body_common() | fingers_camera() | standing(31, "pseudo_huber100"))
+
+
+@dataclass
+class PassthroughV2(BodyV2):
+    action: ActionCfg = field(default_factory=lambda: ActionCfg("passthrough"))
+    rewards: dict = field(default_factory=lambda: body_common() | fingers_camera() | standing_v2(31) | planted())
+
+
+TASKS = {"body_v1": BodyV1, "body_v2": BodyV2, "body_v3": BodyV3, "passthrough_v1": PassthroughV1}

@@ -15,7 +15,7 @@ from ..models.sonic import policy_from_config
 from ..tasks.kinematics import wrist_points
 from ..tasks.reference_bank import ReferenceMotionBank, pick_records
 from ..tasks.state import history_step, matvec, proprio, rot, split
-from ..tasks.rewards import reward_options
+from ..config.load import load_run_config
 from ..tasks.tiangong import TiangongTrackingTask
 
 
@@ -113,7 +113,7 @@ def run(args):
     from isaaclab.app import launch_simulation
     setup_path=args.run/"setup.json"
     setup = json.loads((setup_path if setup_path.is_file() else args.run/"result.json").read_bytes())
-    cfg = setup["config"]
+    cfg = load_run_config(setup)
     ckpt = args.run / args.checkpoint
     digest = sha(ckpt)
     if args.expect and digest != args.expect:
@@ -127,7 +127,7 @@ def run(args):
         if args.parts != 1 or args.part != 0:
             raise ValueError("Keep the original eight lanes together")
     else:
-        full = pick_records(index, "eval", None, cfg["data_seed"]+1, 2)
+        full = pick_records(index, "eval", None, cfg.data_seed+1, 2)
         keys = sorted({r["source"] for r,_ in full})
         take = set(keys[args.part::args.parts])
         selection = [(r,s) for r,s in full if r["source"] in take]
@@ -139,7 +139,7 @@ def run(args):
             raise ValueError("Short fixed evaluation clip")
         per=len(tiles) if fixed else args.batch
         groups=[tiles[j:j+per] for j in range(0,len(tiles),per)]
-    torch.manual_seed(cfg["seed"])
+    torch.manual_seed(cfg.seed)
     torch.set_num_threads(2)
     torch.set_float32_matmul_precision("high")
     dev = "cuda:0"
@@ -148,13 +148,13 @@ def run(args):
     per = len(selection) if fixed else args.batch
     n = max(32,2*per) if fixed else 2*per
     with launch_simulation(cfg_sim, {"device":dev}):
-        env = TrackingEnv(cfg_sim, n, seed=cfg["seed"])
+        env = TrackingEnv(cfg_sim, n, seed=cfg.seed)
         if env.meta["xml_sha256"] != setup["asset"]:
             raise ValueError("Evaluation asset fingerprint mismatch")
-        mode = cfg.get("action_mode","legacy")
-        task = TiangongTrackingTask(env,action_mode=mode,**reward_options(cfg))
+        mode = cfg.task.action.mode
+        task = TiangongTrackingTask(env, cfg.task)
         bank = ReferenceMotionBank(selection, task.fk, dev, mode, task.reward_max)
-        DomainRandomization(env, 2*per, cfg["seed"]+13)
+        DomainRandomization(env, 2*per, cfg.seed+13)
         policy = policy_from_config(cfg).to(dev)
         policy.load_state_dict(torch.load(ckpt,map_location=dev,weights_only=True)["policy"])
         policy.eval()
@@ -164,7 +164,7 @@ def run(args):
         for group in groups:
             for variant in args.variants:
                 name = f"{args.cohort}-{args.part:02d}-{j:05d}-{variant}.npz"
-                values = replay(task,bank,policy,group,cfg["data_seed"]+2+j,variant=="direct",args.cohort=="spans")
+                values = replay(task,bank,policy,group,cfg.data_seed+2+j,variant=="direct",args.cohort=="spans")
                 path = args.out/name
                 with path.with_suffix(".tmp").open("wb") as f:
                     np.savez_compressed(f,**values)

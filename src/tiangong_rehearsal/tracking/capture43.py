@@ -15,13 +15,13 @@ from .tasks.domain_randomization import DomainRandomization
 from .models.sonic import policy_from_config
 from .tasks.reference_bank import ReferenceMotionBank
 from .tasks.state import rot
-from .tasks.rewards import reward_options
+from .config.load import load_run_config
 from .tasks.tiangong import TiangongTrackingTask
 
 
 class RecordedTask(TiangongTrackingTask):
-    def __init__(self, env, lanes, action_mode, **reward_config):
-        super().__init__(env,action_mode,**reward_config)
+    def __init__(self, env, lanes, cfg):
+        super().__init__(env, cfg)
         self.lanes = lanes
         self.poses = []
         self.optics = []
@@ -38,16 +38,16 @@ def capture(run, output, expected_sha, cohort_manifest=None, weights="final.pt",
     from isaaclab.app import launch_simulation
     manifest=run/"result.json"
     result=json.loads((manifest if manifest.exists() else run/"setup.json").read_bytes())
-    cfg, held = result["config"], result["heldout"]
+    cfg, held = load_run_config(result), result["heldout"]
     checkpoint = run / weights
     digest = sha(checkpoint)
     if expected_sha and digest != expected_sha:
         raise ValueError("Final checkpoint SHA256 mismatch")
-    horizon=cfg["eval_steps"]
+    horizon=cfg.eval_steps
     if long:
         if cohort_manifest or not result.get("long_heldout"):
             raise ValueError("Long captures use the run's own long-horizon clips")
-        horizon,held=cfg["long_eval_steps"],result["long_heldout"]
+        horizon,held=cfg.long_eval_steps,result["long_heldout"]
     if cohort_manifest:
         cohort=json.loads(cohort_manifest.read_bytes())
         if cohort["index_sha256"]!=result["index_sha256"] or cohort["clock_ns"]!=DT:
@@ -55,7 +55,7 @@ def capture(run, output, expected_sha, cohort_manifest=None, weights="final.pt",
         horizon,held=cohort["horizon"],cohort["heldout"]
     k=len(held)
     spans = [(r, {key:r[key] for key in ("start", "stop", "first_ns", "samples", "windows")}) for r in held]
-    torch.manual_seed(cfg["seed"])
+    torch.manual_seed(cfg.seed)
     torch.set_num_threads(2)
     torch.set_float32_matmul_precision("high")
     dev = "cuda:0"
@@ -65,13 +65,13 @@ def capture(run, output, expected_sha, cohort_manifest=None, weights="final.pt",
         ck=torch.load(checkpoint,map_location=dev,weights_only=True)
         policy.load_state_dict(ck["policy"] if "policy" in ck else ck)
         e = len(policy.encoders)
-        env = TrackingEnv(sim, max(32, e*k+1), seed=cfg["seed"])
+        env = TrackingEnv(sim, max(32, e*k+1), seed=cfg.seed)
         if env.meta["xml_sha256"] != result["asset"]:
             raise ValueError("Evaluation asset fingerprint mismatch")
-        task = RecordedTask(env, e*k, cfg.get("action_mode","legacy"), **reward_options(cfg))
+        task = RecordedTask(env, e*k, cfg.task)
         bank = ReferenceMotionBank(spans, task.fk, dev, task.action_mode, task.reward_max)
-        DomainRandomization(env, e*k, cfg["seed"]+13)
-        metrics, traces = evaluate(task, bank, policy, cfg["data_seed"]+2, horizon, trace=True)
+        DomainRandomization(env, e*k, cfg.seed+13)
+        metrics, traces = evaluate(task, bank, policy, cfg.data_seed+2, horizon, trace=True)
         if len(task.poses) != horizon+1:
             raise RuntimeError("Expected reset and one recorded pose per control step")
         f = bank.starts[None, :] + torch.arange(horizon+1, device=dev)[:, None]
@@ -87,7 +87,7 @@ def capture(run, output, expected_sha, cohort_manifest=None, weights="final.pt",
                                    measured[np.isfinite(measured)], atol=.02, rtol=0.)
         metadata = dict(checkpoint_sha256=digest, asset_sha256=result["asset"], heldout=held,
                         cohort_sha256=sha(cohort_manifest) if cohort_manifest else None,
-                        hinge_names=env.names, seed=cfg["data_seed"]+2, metrics=metrics,
+                        hinge_names=env.names, seed=cfg.data_seed+2, metrics=metrics,
                         order=["reference",*policy.encoders], clock_ns=DT)
         out = dict(qpos=qpos, tip_camera=tip_cam, camera_center=three(bank.arr["c"][f],center),
                    camera_rotation=three(bank.arr["cr"][f],rotation),

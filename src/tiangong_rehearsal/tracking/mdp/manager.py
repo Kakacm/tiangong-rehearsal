@@ -5,10 +5,10 @@ from .terminations import terminations
 
 
 class RewardManager:
-    def __init__(self, terms, termination_cfg, fall_penalty):
-        self.terms = terms
-        self.termination_cfg = termination_cfg
-        self.fall_penalty = fall_penalty
+    def __init__(self, cfg):
+        self.terms = cfg.rewards
+        self.termination_cfg = cfg.terminations
+        self.fall_penalty = cfg.fall_penalty
 
     @property
     def reward_max(self):

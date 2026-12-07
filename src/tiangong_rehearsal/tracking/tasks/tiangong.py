@@ -5,11 +5,11 @@ import torch
 import warp as wp
 
 from ..asset import HAND, HEAD
-from ..config.presets import reward_terms
-from ..config.terms import TerminationCfg
+from ..config.load import legacy_task_cfg
+from ..config.task import TaskCfg
 from ..mdp.manager import RewardManager
 from .kinematics import CollisionProxy, Kinematics, mesh_points, wrist_points
-from .rewards import PROFILE_CEILING, REWARD_PROFILES, imagined_actor_reward, reward_ceiling, tracking_reward
+from .rewards import imagined_actor_reward, tracking_reward
 from .state import rot, split, state
 
 
@@ -28,55 +28,31 @@ def sole_corners(fk):
 class TiangongTrackingTask:
     """Apply policy commands in Newton and evaluate shared kinematics and rewards in either rollout."""
 
-    def __init__(
-        self,
-        env,
-        action_mode="legacy",
-        *,
-        body_position_weight=0.0,
-        fall_penalty=0.0,
-        pelvis_drift="exp50",
-        reward_profile="v1",
-    ):
-        if action_mode not in ("legacy", "midpoint", "residual", "passthrough", "body"):
-            raise ValueError(f"Unknown command interface {action_mode}")
-        self.action_mode = action_mode
-        if not all(np.isfinite(v) and v >= 0 for v in (body_position_weight, fall_penalty)):
-            raise ValueError("Body position weight and fall penalty must be finite and nonnegative")
-        self.body_position_weight = body_position_weight
-        self.fall_penalty = fall_penalty
-        if pelvis_drift not in ("exp50", "exp150", "pseudo_huber100"):
-            raise ValueError(f"Unknown pelvis drift cost {pelvis_drift}")
-        if reward_profile not in REWARD_PROFILES:
-            raise ValueError(f"Unknown reward profile {reward_profile}")
-        if reward_profile != "v1" and action_mode not in ("passthrough", "body"):
-            raise ValueError("Standing reward profiles need a standing command interface")
-        if reward_profile == "v3" and action_mode != "body":
-            raise ValueError("The v3 joint groups cover exactly the 29 body joints")
-        self.pelvis_drift = pelvis_drift
-        self.reward_profile = reward_profile
-        self.critic_offset = reward_profile != "v1"
-        self.reward_max = reward_ceiling(action_mode) + body_position_weight + PROFILE_CEILING[reward_profile]
-        self.reward_manager = RewardManager(
-            reward_terms(action_mode, reward_profile, pelvis_drift, body_position_weight),
-            TerminationCfg(drift_limit=0.5 if self.critic_offset else None), fall_penalty,
-        )
+    def __init__(self, env, cfg=None, **options):
+        if not isinstance(cfg, TaskCfg):
+            if cfg is not None:
+                options["action_mode"] = cfg
+            cfg = legacy_task_cfg(options)
+        elif options:
+            raise TypeError("Pass either a TaskCfg or historical task options")
+        self.cfg = cfg
+        self.action_mode = action_mode = cfg.action.mode
+        self.reward_manager = RewardManager(cfg)
         self.env = env
         self.device = env.device
         self.fk = Kinematics(device=self.device)
         self.proxy = CollisionProxy(self.fk)
         m = self.fk.model
-        if body_position_weight:
-            links = (
-                "waist_pitch_link",
-                "ankle_roll_l_link",
-                "ankle_roll_r_link",
-                "elbow_pitch_l_link",
-                "wrist_roll_l_link",
-                "elbow_pitch_r_link",
-                "wrist_roll_r_link",
-            )
-            self.position_links = [self.fk.body_indices.index(m.body(n).id) for n in links]
+        links = (
+            "waist_pitch_link",
+            "ankle_roll_l_link",
+            "ankle_roll_r_link",
+            "elbow_pitch_l_link",
+            "wrist_roll_l_link",
+            "elbow_pitch_r_link",
+            "wrist_roll_r_link",
+        )
+        self.position_links = [self.fk.body_indices.index(m.body(n).id) for n in links]
         names = env.drives
         # DEX supermimic/robot.py DEFAULT_JOINT_POS.
         nominal = {
@@ -124,6 +100,18 @@ class TiangongTrackingTask:
         self.rb = torch.tensor(
             [env.rb_names.index(m.body(i).name) if i else 0 for i in range(m.nbody)], device=self.device
         )
+
+    @property
+    def reward_max(self):
+        return self.reward_manager.reward_max
+
+    @property
+    def critic_offset(self):
+        return self.cfg.observations.critic_reset_offset
+
+    @property
+    def fall_penalty(self):
+        return self.cfg.fall_penalty
 
     def read(self):
         env = self.env
@@ -207,3 +195,6 @@ class TiangongTrackingTask:
 
     def imagined_actor_reward(self, reward, fall, alive):
         return imagined_actor_reward(self.fall_penalty, reward, fall, alive)
+
+
+TrackingTask = TiangongTrackingTask

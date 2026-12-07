@@ -1,7 +1,11 @@
+from pathlib import Path
+
 import pytest
 import torch
 
 from fixtures.make_reward_golden import GOLDEN, actor_gradient, cpu_env, transition
+from tiangong_rehearsal.tracking.config.load import legacy_task_cfg, load_run_config
+from tiangong_rehearsal.tracking.config.presets import TASKS
 from tiangong_rehearsal.tracking.tasks.tiangong import TiangongTrackingTask
 
 CASES = torch.load(GOLDEN, map_location="cpu", weights_only=True)
@@ -32,3 +36,18 @@ def test_tracking_parity(name, env):
             close(actual["terms"][key], value)
     if "actor_gradient" in case:
         close(actor_gradient(task, case["samples"][0][0]), case["actor_gradient"])
+
+
+@pytest.mark.parametrize("name", TASKS)
+def test_preset_matches_flat_setup(name):
+    assert TASKS[name]() == legacy_task_cfg(CASES[name]["options"])
+
+
+def test_local_archived_setups():
+    root = Path(__file__).resolve().parents[1] / "runs/tracking"
+    paths = sorted(root.glob("body_v[123]_eval/**/setup.json"))
+    if not paths:
+        pytest.skip("No archived local tracking runs")
+    for path in paths:
+        name = path.relative_to(root).parts[0].removesuffix("_eval")
+        assert load_run_config(path).task == TASKS[name]()

@@ -17,7 +17,7 @@ from tiangong_rehearsal.tracking.runners.repeatability import (
     repeat_statistics,
 )
 from tiangong_rehearsal.tracking.tasks.reference_bank import panel_spans
-from tiangong_rehearsal.tracking.tasks.rewards import reward_options, standing_costs
+from tiangong_rehearsal.tracking.tasks.rewards import standing_costs
 
 
 def test_named_preset_and_legacy_codec_shape(tmp_path):
@@ -31,9 +31,10 @@ def test_named_preset_and_legacy_codec_shape(tmp_path):
         1000,
         "retarget",
     )
-    assert reward_options(vars(args)) == dict(
-        pelvis_drift="pseudo_huber100", body_position_weight=1, fall_penalty=2, reward_profile="v1"
-    )
+    task = args.task
+    assert task.fall_penalty == 2 and task.terminations.drift_limit is None
+    assert task.rewards["pelvis_xy"].params == dict(form="pseudo_huber", scale=0.10)
+    assert [task.rewards[k].weight for k in ("stance_body_position", "arm_body_position")] == [0.5, 0.5]
     panel_run = parse_args(required + ["--preset", "passthrough_v1", "--eval-panel", "panel.json"])
     assert panel_run.full_width and panel_run.eval_repeats == PANEL_REPEATS
     assert not parse_args(required + ["--preset", "passthrough_v1", "--no-full-width"]).full_width

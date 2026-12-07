@@ -5,8 +5,7 @@ import pytest
 import torch
 
 from tiangong_rehearsal.tracking.asset import ASSET
-from tiangong_rehearsal.tracking.config.presets import common
-from tiangong_rehearsal.tracking.config.terms import TerminationCfg
+from tiangong_rehearsal.tracking.config.load import legacy_task_cfg
 from tiangong_rehearsal.tracking.mdp.manager import RewardManager
 from tiangong_rehearsal.tracking.env import DelayQueue
 from tiangong_rehearsal.tracking.models.sonic import features
@@ -66,7 +65,7 @@ def test_local_state_delta_and_both_encoder_inputs_follow_predicted_rotation():
 
 def test_standing_site_xy_changes_neither_shared_reward_nor_termination():
     task = object.__new__(Task)
-    task.reward_manager = RewardManager(common(legacy=True), TerminationCfg(), 0.)
+    task.reward_manager = RewardManager(legacy_task_cfg({}))
     task.env = SimpleNamespace(lo=torch.full((43,),-1.), hi=torch.ones(43))
     def pose(offset):
         p = torch.tensor(offset) + torch.tensor([0.,0.,1.])
