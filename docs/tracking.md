@@ -43,12 +43,28 @@
 
 `--preset body_v4` 继承 `BodyV3`。前 8,000 轮将骨盆漂移终止半径从 1.5 m 按余弦降到 0.5 m。外推扰动在第 1,000 至 6,000 轮从零线性升到原幅值，critic 观测的起点偏移截断在 1.5 m。默认奖励权重与 v3 相同，每秒奖励上限固定为 13。固定片段、长回放和全库评测始终采用课程终值。可用 `--set task.curriculum.drift_limit.finish=4000` 改变收紧的时长。每轮实际参数保存在 `training.jsonl` 的 `curriculum` 字段。[课程预设](../src/tiangong_rehearsal/tracking/config/presets.py) · [课程执行](../src/tiangong_rehearsal/tracking/mdp/curriculum.py)
 
+### 独立头手 tokenizer
+
+监督样本来自 50 Hz 参考库。编码器读取与身体相同的十帧窗口，解码器预测下一控制步的 14 个角并重建窗口。颈部占 8 维，左右手各占 16 维，共 40 维。两侧共用手编码器和解码器，输入有侧别标志，两侧的正关节角都代表屈曲。每个角用两个 32 级 FSQ 坐标表达粗位置和细位置，余下坐标编码窗口运动。关节误差按活动范围归一化。[模型](../src/tiangong_rehearsal/tracking/models/head_hand.py)
+
+训练集使用 7,502,026 个有效窗口，另从正式 eval split 的 8 个常规评测片段取得 2,727 个窗口。建缓存时用 `--exclude-setup` 排除了历史 v3 开发评测和长评测预留的训练源。遮挡时参考关节角仍可运动。连续两帧被遮挡的 208,681 个单手转移中，10,123 个姿态保持不变。下一步手角损失要求该手当前帧和目标帧均可见，窗口重建按每一帧的可见性计分。[数据选择](../src/tiangong_rehearsal/tracking/head_hand/data.py) · [训练与指标](../src/tiangong_rehearsal/tracking/head_hand/train.py)
+
+| 留出集方法 | 关节角平均 / P95（°） | 掌系指尖平均 / P95（mm） |
+| --- | ---: | ---: |
+| 保持当前参考 | 0.291 / 1.212 | 0.673 / 2.413 |
+| 线性外推 | 0.041 / 0.170 | 0.104 / 0.408 |
+| 连续 token | 0.030 / 0.122 | 0.081 / 0.350 |
+| 32 级 FSQ | 0.039 / 0.127 | 0.096 / 0.356 |
+
+这组结果衡量下一帧参考预测。每个关节、每只手的拇指尖和食指尖的样本数与分位数保存在运行目录的 `metrics.json`。训练曲线保存在 W&B 项目 `tiangong-rehearsal` 的 `head_hand` 组。
+
 SuperMimic 先将物理转移写入回放，再用连续 8 个状态拟合 7 次转移。策略从回放的起点展开 32 步，每一步都从预测状态构造朝向特征和本体历史。当前控制步的 4 个延时子步目标进入动力学。演员目标用存活概率和 critic 的末态值，critic 用有参考支持的时间步拟合 GAE 目标。PPO 每轮采集 24 步，调用 SONIC 发布版的回报、损失和 KL 调度。[动力学学习](../src/tiangong_rehearsal/tracking/learners/world_model.py) · [策略学习](../src/tiangong_rehearsal/tracking/learners/policy.py) · [PPO](../src/tiangong_rehearsal/tracking/learners/ppo.py)
 
 ## 校准、回放与运维入口
 
 | 用途 | 命令或文件 |
 | --- | --- |
+| 离线训练头手 token 并对比基线 | `python -m tiangong_rehearsal.tracking.head_hand.train --out data/tracking/head_hand/tokenizer_v1 --exclude-setup runs/tracking/body_v3_eval/model/setup.json` |
 | 训练身体课程 | `python -m tiangong_rehearsal.tracking.train --preset body_v4 --method sm --out runs/tracking/v4` |
 | 构建参考缓存、拟合并确认手角 | `python -m tiangong_rehearsal.tracking.calibration.data`、`python -m tiangong_rehearsal.tracking.calibration.hands --help` |
 | 训练前软硬件检查、生成服务器传输清单 | `bash scripts/server_check.sh --help`、`python -m tiangong_rehearsal.tracking.tools.prepare_server --help` |
