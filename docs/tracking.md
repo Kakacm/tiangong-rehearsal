@@ -6,22 +6,22 @@
 
 | 想了解或修改的内容 | 实现 |
 | --- | --- |
-| 训练顺序、单卡与多卡、评测和存盘时机 | [TrackingRunner.learn](../src/tiangong_rehearsal/tracking/runners/training.py) 和 [RunConfig](../src/tiangong_rehearsal/tracking/runners/config.py) |
+| 训练顺序、单卡与多卡、评测和存盘时机 | [TrackingRunner.learn](../src/tiangong_rehearsal/tracking/runners/training.py) 和 [RunConfig](../src/tiangong_rehearsal/tracking/config/run.py) |
 | 参考窗口和时钟，按 episode 划分的数据，按回报采样的起点 | [50 Hz 参考索引](../src/tiangong_rehearsal/tracking/reference.py) 和 [参考动作库](../src/tiangong_rehearsal/tracking/tasks/reference_bank.py) |
 | 人侧、天工两路各自如何编码一个动作，怎样取同一个 token 去控制机器人 | [SONIC 策略](../src/tiangong_rehearsal/tracking/models/sonic.py)、[人手特征](../src/tiangong_rehearsal/tracking/models/hand_features.py) 和 [辅助损失](../src/tiangong_rehearsal/tracking/models/token_losses.py) |
 | 世界模型预测哪些量，怎样用物理轨迹训练它 | [状态和观测](../src/tiangong_rehearsal/tracking/tasks/state.py)、[局部增量动力学](../src/tiangong_rehearsal/tracking/models/dynamics.py) 和 [WorldModelLearner](../src/tiangong_rehearsal/tracking/learners/world_model.py) |
 | 想象中每一步用什么参考，梯度如何回到两路编码器，哪里遇到跌倒或片段边界 | [ActorCriticPolicyLearner](../src/tiangong_rehearsal/tracking/learners/policy.py) |
 | PPO 的物理 rollout、优势、minibatch 和上游损失适配 | [物理采样](../src/tiangong_rehearsal/tracking/runners/collection.py) 和 [SonicPPO](../src/tiangong_rehearsal/tracking/learners/ppo.py) |
-| 31 路策略动作和 12 路手指角怎样组合，奖励怎么算 | [天工执行接口](../src/tiangong_rehearsal/tracking/tasks/tiangong.py)、[子步与位置执行器](../src/tiangong_rehearsal/tracking/env.py) 和 [共享奖励](../src/tiangong_rehearsal/tracking/tasks/rewards.py) |
+| 31 路策略动作和 12 路手指角怎样组合，奖励怎么算 | [天工执行接口](../src/tiangong_rehearsal/tracking/tasks/tiangong.py)、[子步与位置执行器](../src/tiangong_rehearsal/tracking/env.py) 和 [奖励组合](../src/tiangong_rehearsal/tracking/mdp/manager.py) |
 | 怎么评测同一段动作，怎么统计指尖、手型、接触和提前终止 | [两路物理回放](../src/tiangong_rehearsal/tracking/runners/evaluation.py) 和 [逐段统计](../src/tiangong_rehearsal/tracking/runners/evaluation_metrics.py) |
 
 ## 一次控制和一次训练更新
 
 控制频率为 50 Hz。参考库在当前时刻取未来 10 个样本，相邻样本相隔 0.1 s。本体历史是最近 10 个控制步。天工编码器读关节位置、速度和目标根朝向。人侧编码器读腿部参考、头手观测和相对朝向。两种朝向特征均使用这一步的机器人根姿态。量化模式下两路共用 FSQ，连续模式下使用 tanh。[参考窗口](../src/tiangong_rehearsal/tracking/tasks/reference_bank.py) · [特征与编码](../src/tiangong_rehearsal/tracking/models/sonic.py)
 
-`--preset passthrough_v1` 采用两个 48 维槽，每槽前 32 维用于身体和相机上下文，后 16 维用于该侧手形。旧直通权重仍按 16 + 16 读取。控制解码器读 token 和本体历史，输出身体 29 路和颈部 2 路。运动学解码器从同一 token 还原下一个 20 ms 控制时刻的左右手各 6 个角。手指目标经限幅后走位置执行器，探索噪声只加在 31 路策略动作上。两侧上下文始终参与对齐和循环。遮挡仅屏蔽该手的手形维度和对应监督。[解码器](../src/tiangong_rehearsal/tracking/models/sonic.py) · [手部损失](../src/tiangong_rehearsal/tracking/models/token_losses.py) · [执行命令](../src/tiangong_rehearsal/tracking/tasks/tiangong.py)
+`--preset passthrough_v1` 采用两个 48 维槽，每槽前 32 维用于身体和相机上下文，后 16 维用于该侧手形。旧直通权重仍按 16 + 16 读取。控制解码器读 token 和本体历史，输出身体 29 路和颈部 2 路。运动学解码器从同一 token 还原下一个 20 ms 控制时刻的左右手各 6 个角。手指目标经限幅后走位置执行器，探索噪声只加在 31 路策略动作上。两侧上下文始终参与对齐和循环。人侧按每只手的可见性屏蔽相应监督。训练用头部相机坐标系下左右拇指尖和食指尖的位置误差计分，四点取平均。奖励项 `fingers_camera` 权重为 0.5，高斯尺度为 25 mm。[解码器](../src/tiangong_rehearsal/tracking/models/sonic.py) · [手部损失](../src/tiangong_rehearsal/tracking/models/token_losses.py) · [执行命令](../src/tiangong_rehearsal/tracking/mdp/actions.py)
 
-`--preset body_v1` 只保留天工编码器，对应原版 SONIC 的机器人动作编码器。它读未来 10 帧 29 个身体关节的位置、速度和相对根朝向，输出 2 × 32 维 token，默认与 SONIC 一样用 32 级 FSQ（`--no-fsq` 改回 tanh）。控制解码器读 token 和 10 帧 93 维本体历史，输出 29 路身体动作；运动学解码器只用于重建损失。颈部 2 路和 Revo2 12 路直接执行下一帧参考角，不进 token、不加探索噪声，奖励也不计手指项和颈部关节项。评测只跑天工一路。头和手的编码器与解码器另行训练。[BodySonic](../src/tiangong_rehearsal/tracking/models/sonic.py) · [执行命令](../src/tiangong_rehearsal/tracking/tasks/tiangong.py) · [启动脚本](../scripts/start_body.sh)
+`--preset body_v1` 只保留天工编码器，对应原版 SONIC 的机器人动作编码器。它读未来 10 帧 29 个身体关节的位置、速度和相对根朝向，输出 2 × 32 维 token，默认与 SONIC 一样用 32 级 FSQ（`--no-fsq` 改回 tanh）。控制解码器读 token 和 10 帧 93 维本体历史，输出 29 路身体动作；运动学解码器只用于重建损失。颈部 2 路和 Revo2 12 路直接执行下一帧参考角，不进 token、不加探索噪声，奖励也不计手指项和颈部关节项。评测只跑天工一路。头和手的编码器与解码器另行训练。[BodyV1 预设](../src/tiangong_rehearsal/tracking/config/presets.py) · [BodySonic](../src/tiangong_rehearsal/tracking/models/sonic.py) · [执行命令](../src/tiangong_rehearsal/tracking/mdp/actions.py) · [启动脚本](../scripts/start_body.sh)
 
 `--preset body_v2` 沿用 `body_v1` 的网络与执行接口，只改奖励和训练流程，针对 `body_v1` 的长时漂移与后期退化：
 - **骨盆偏移**：改为有界的 `exp(−d²/0.15²) − 1`。骨盆离开回合起点超过 0.5 m 时按跌倒终止，同样扣 1。
@@ -31,7 +31,7 @@
 - **学习率**：演员学习率从第 10,000 轮起余弦衰减到 10%。
 - **评测**：每次周期评测额外保存 `checkpoint-XXXXXX.pt`。每 2,000 轮另起进程跑一次 1,500 步（30 s）的长时漂移评测，片段与训练、常规评测都不重叠，结果写入 `long-*.json`，W&B 前缀为 `long/`。
 
-[奖励](../src/tiangong_rehearsal/tracking/tasks/rewards.py) · [起点偏移](../src/tiangong_rehearsal/tracking/tasks/state.py) · [运行器](../src/tiangong_rehearsal/tracking/runners/training.py)
+[BodyV2 预设](../src/tiangong_rehearsal/tracking/config/presets.py) · [奖励函数](../src/tiangong_rehearsal/tracking/mdp/rewards.py) · [起点偏移](../src/tiangong_rehearsal/tracking/tasks/state.py) · [运行器](../src/tiangong_rehearsal/tracking/runners/training.py)
 
 `--preset body_v3` 在 `body_v2` 上只改奖励。`body_v2` 的策略把右手压在骨盆和腰上作支撑：右前臂与躯干接触帧达 99.7%，右腿外展外旋约 35°。这种姿态在 `body_v2` 下几乎不扣分：自碰代理只穿透 2–5 mm，每秒约扣 0.005；17 轴上半身误差取平均，左臂跟好后右臂误差被稀释；腿部也没有关节项。改动如下：
 - **分组关节项**：左腿、右腿各 0.5，腰 0.2，左臂、右臂各 0.4，替换原上半身合并项。参考腿部是固定对称站姿。
@@ -39,7 +39,7 @@
 - **粗、细两半**：细的一半为高斯（关节 0.1 rad，指尖 25 mm）。粗的一半改用 Cauchy（关节 0.3 rad，指尖 150 mm），在右臂贴身这类大误差下仍有梯度。
 - **自碰**：臂手与躯干代理距离低于 5 mm 即按 `((d − 5 mm)/10 mm)²` 扣分，贴身姿态每秒约扣 0.6。
 
-按 `body_v2` 第 18,000 轮的四段回放复算，新增各项在实际姿态上每秒合计 −0.06 到 0.64，在参考姿态上约 3.0。
+按 `body_v2` 第 18,000 轮的四段回放复算，新增各项在实际姿态上每秒合计 −0.06 到 0.64，在参考姿态上约 3.0。[BodyV3 预设](../src/tiangong_rehearsal/tracking/config/presets.py)
 
 SuperMimic 先将物理转移写入回放，再用连续 8 个状态拟合 7 次转移。策略从回放的起点展开 32 步，每一步都从预测状态构造朝向特征和本体历史。当前控制步的 4 个延时子步目标进入动力学。演员目标用存活概率和 critic 的末态值，critic 用有参考支持的时间步拟合 GAE 目标。PPO 每轮采集 24 步，调用 SONIC 发布版的回报、损失和 KL 调度。[动力学学习](../src/tiangong_rehearsal/tracking/learners/world_model.py) · [策略学习](../src/tiangong_rehearsal/tracking/learners/policy.py) · [PPO](../src/tiangong_rehearsal/tracking/learners/ppo.py)
 
@@ -67,9 +67,21 @@ H20Z 开发启动脚本载入确认过的连续手角权重和预设，在训练
 
 ## 入口与检查点
 
-新一轮训练用 `python -m tiangong_rehearsal.tracking.train --preset body_v3 --method sm` 或 `--method ppo`（手部直通的旧方案用 `--preset passthrough_v1`），用 `--out` 指定输出目录，保存权重的固定片段回放用 `python -m tiangong_rehearsal.tracking.evaluate43`。`--warm-start` 恢复策略、critic 和动力学权重，迭代数按累计轮次计算，优化器和经验回放重新建立。[检查点读写](../src/tiangong_rehearsal/tracking/runners/checkpoints.py)
+训练通过 `--preset` 选择任务，`--method sm` 或 `--method ppo` 选择学习器。`BodyV2` 继承 `BodyV1` 的身体动作接口，`BodyV3` 再继承 `BodyV2` 的终止条件和 critic 观测。`PassthroughV1` 继承 `BodyV1`，使用 31 路策略动作和 12 路手角解码。省略预设会选择基础直通配置。要使用全宽网络、32 维上下文和已校准的手角设置，显式选择 `passthrough_v1`。[预设定义](../src/tiangong_rehearsal/tracking/config/presets.py)
 
-`setup.json` 中的 `code_sha256` 与服务器传输清单都递归覆盖训练子包。历史实验的结果和启动参数位于数据目录（`TIANGONG_DATA`）下的 `tracking/` 各运行目录。
+```bash
+.venv/bin/python -m tiangong_rehearsal.tracking.train --method sm --preset body_v3 --out runs/tracking/v3_override \
+    --set task.rewards.right_arm.weight=0.6 --set task.terminations.drift_limit=1.0
+
+.venv/bin/python -m tiangong_rehearsal.tracking.train --method sm --preset passthrough_v1 --out runs/tracking/hand_tracking \
+    --codec data/tracking/preflight_v1/codec/weights.pt --codec-splits data/tracking/hand_passthrough/reference_cache/manifest.json
+```
+
+`--set` 可以重复，右侧按 JSON 解析。每个奖励项都有函数、权重和参数，指尖距离尺度可用 `--set task.rewards.fingers_camera.params.scale=0.025` 指定，单位为米。奖励上限是所有正向项权重之和。`body_v1`、`body_v2`、`body_v3`、`passthrough_v1` 的每秒上限依次为 10、11、13 和 10.5。[命令行](../src/tiangong_rehearsal/tracking/runners/config.py) · [奖励管理器](../src/tiangong_rehearsal/tracking/mdp/manager.py)
+
+每个运行的 `setup.json` 在 `config` 下保存 `schema: 2`、`task_preset`、解析后的 `task` 和 `algo`、`data`、`eval`、`log` 四组设置。回放按已保存的奖励、观测、动作和终止配置重建任务，奖励函数名通过注册表解析。旧版扁平配置中的 `body` 和 `passthrough` 实验可直接回放。`code_sha256` 记录训练子包的源码指纹。[配置读写](../src/tiangong_rehearsal/tracking/config/load.py)
+
+固定片段回放使用 `python -m tiangong_rehearsal.tracking.evaluate43`。`--warm-start` 恢复策略、critic 和动力学权重，迭代数按累计轮次计算，优化器和经验回放重新建立。[检查点读写](../src/tiangong_rehearsal/tracking/runners/checkpoints.py)
 
 ### 全动作库闭环评测
 
