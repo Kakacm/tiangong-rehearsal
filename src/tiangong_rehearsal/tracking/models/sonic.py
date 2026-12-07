@@ -1,5 +1,7 @@
 """Paired reference encoders → shared continuous/FSQ token → control and kinematic decoders."""
 
+import math
+
 import torch
 from omegaconf import OmegaConf
 from torch import nn
@@ -7,19 +9,22 @@ from vector_quantize_pytorch import FSQ
 
 from ...third_party.gear_sonic.trl.modules.base_module import BaseModule
 from ..config.load import load_run_config
+from ..tasks.state import proprio_dim
 from .hand_features import hand_shapes, retarget_shapes
 from .token_losses import AUX, passthrough_losses
 
 
 ROBOT = 2 * 43 + 6
 BODY = 29  # DEX legs, waist and arms; the neck and Revo2 follow their reference directly
-BODY_PROPRIO = 6 + 3 * BODY
+BODY_PROPRIO = proprio_dim(BODY)
+HEAD_HAND_TOKEN_DIM = 40
 BODY_ROBOT = 2 * BODY + 6
 HUMAN = 10 * 24 + 137 + 6  # leg reference, optical observations and relative root orientation
 TOKEN_SLOTS = 2
 SLOT_DIM = 32
 HAND_DIM = 16
 HISTORY = 10
+FSQ_LEVELS = 32
 
 
 def block(inputs, outputs, widths, time_in=None, time_out=None):
@@ -77,7 +82,7 @@ class TokenPolicy(nn.Module):
     @staticmethod
     def _quantizer():
         # A 32-level scalar fits in uint8, a packed index for the entire slot overflows int64.
-        return FSQ([32], return_indices=False, materialize_codebook=False)
+        return FSQ([FSQ_LEVELS], return_indices=False, materialize_codebook=False)
 
     def actor(self, ref, root_R, history, use_human, auxiliary=False, per_sample=False):
         action, _, losses = self.commands(ref, root_R, history, use_human, auxiliary, per_sample)
@@ -172,6 +177,25 @@ class PassthroughSonic(TokenPolicy):
         return action, hand, losses
 
 
+class _BodyFSQ(torch.autograd.Function):
+    """Use the library's exact codes and retain the tanh derivative at large body logits."""
+
+    @staticmethod
+    def forward(ctx, logits, quantizer):
+        ctx.save_for_backward(logits)
+        return quantizer.quantize(logits)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        logits, = ctx.saved_tensors
+        # The even-level FSQ bound uses eps=1e-3 and a half-bin offset.
+        half_range = (FSQ_LEVELS - 1) * 1.001 / 2
+        shift = math.atanh(0.5 / half_range)
+        tail = (-2 * (logits + shift).abs()).exp()
+        slope = (4 * half_range / (FSQ_LEVELS // 2)) * tail / (1 + tail).square()
+        return grad_output * slope, None
+
+
 class BodySonic(TokenPolicy):
     """SONIC robot-motion encoder over the 29 body joints. The neck and Revo2 are commanded outside the token."""
 
@@ -179,20 +203,35 @@ class BodySonic(TokenPolicy):
     proprio_dim = BODY_PROPRIO
     encoders = ("robot",)
 
-    def __init__(self, quantized=False, small=False):
+    def __init__(self, quantized=False, small=False, head_hand_conditioning=False):
         super().__init__()
+        self.head_hand_conditioning = head_hand_conditioning
+        self.proprio_dim = proprio_dim(BODY, head_hand_conditioning)
+        self.head_hand_token_dim = HEAD_HAND_TOKEN_DIM if head_hand_conditioning else 0
         encoder, controller = _widths(small)
         self.robot = block(BODY_ROBOT, SLOT_DIM, encoder, time_in=HISTORY, time_out=TOKEN_SLOTS)
-        self.control = block(self.token_dim + HISTORY * BODY_PROPRIO, BODY, controller)
+        self.base_inputs = self.token_dim + HISTORY * BODY_PROPRIO
+        self.control = block(self.token_dim + HISTORY * self.proprio_dim + self.head_hand_token_dim, BODY, controller)
+        if head_hand_conditioning:
+            with torch.no_grad():
+                self.control.module[0].weight[:, self.base_inputs:].zero_()
         self.kin = block(SLOT_DIM, BODY_ROBOT, encoder, time_in=TOKEN_SLOTS, time_out=HISTORY)
         self.fsq = self._quantizer()
         self.quantized = quantized
         self.aux_weights = {"recon": AUX["recon"]}
 
+    def code(self, h):
+        if self.head_hand_conditioning and self.quantized and h.requires_grad and torch.is_grad_enabled():
+            return _BodyFSQ.apply(h.float(), self.fsq).to(h.dtype)
+        return super().code(h)
+
     def commands(self, ref, root_R, history, branch=None, auxiliary=False, per_sample=False):
         target = body_features(ref, root_R)
         token = self.code(self.robot(target.contiguous()))
-        action = self.control(torch.cat((token.flatten(-2), history.flatten(-2)), -1))
+        inputs = [token.flatten(-2), history[..., :BODY_PROPRIO].flatten(-2)]
+        if self.head_hand_conditioning:
+            inputs.extend((ref["head_hand_tokens"].detach(), history[..., BODY_PROPRIO:].flatten(-2)))
+        action = self.control(torch.cat(inputs, -1))
         losses = {}
         if auxiliary:
             reconstruction = (self.kin(token.contiguous()) - target).square().mean((-1, -2))
@@ -200,9 +239,9 @@ class BodySonic(TokenPolicy):
         return action, None, losses
 
 
-def build_policy(mode, quantized, small, hand_weight=100.0, hand_geometry="landmarks", context_dim=16):
+def build_policy(mode, quantized, small, hand_weight=100.0, hand_geometry="landmarks", context_dim=16, head_hand_conditioning=False):
     if mode == "body":
-        return BodySonic(quantized, small)
+        return BodySonic(quantized, small, head_hand_conditioning)
     if mode == "passthrough":
         return PassthroughSonic(quantized, small, hand_weight, hand_geometry, context_dim)
     raise ValueError(f"Unsupported action mode {mode!r}")
@@ -212,5 +251,6 @@ def policy_from_config(config):
     """Resolve saved and current run settings through the same checkpoint-compatible factory."""
     cfg = load_run_config(config)
     return build_policy(
-        cfg.task.action.mode, cfg.algo.fsq, not cfg.algo.full_width, cfg.algo.hand_weight, cfg.algo.hand_geometry, cfg.algo.context_dim
+        cfg.task.action.mode, cfg.algo.fsq, not cfg.algo.full_width, cfg.algo.hand_weight, cfg.algo.hand_geometry, cfg.algo.context_dim,
+        cfg.task.observations.head_hand_conditioning,
     )

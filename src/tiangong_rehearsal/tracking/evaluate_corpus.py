@@ -114,7 +114,7 @@ def rollout(task, bank, policy, delays, max_steps=None):
     """Return per-step metrics (T, spans, M), the scored-step mask (T, spans), falls and path lengths."""
     from .mdp.context import wrist_camera
     from .mdp.terminations import fall_margins
-    from .tasks.state import history_step, proprio, split
+    from .tasks.state import history_step, split
 
     env, ref = task.env, bank.arr
     spans = len(bank.starts)
@@ -127,7 +127,7 @@ def rollout(task, bank, policy, delays, max_steps=None):
     task.reset_pose(bank, frame, lanes)
     current = task.read()
     previous_action = torch.zeros(env.count, task.action_dim, device=env.device)
-    history = proprio(current, previous_action, task.neutral)[:, None].expand(-1, 10, -1).clone()
+    history = task.proprio(current, previous_action)[:, None].expand(-1, 10, -1).clone()
     origin = current[:, :2].clone()
     previous_xy = origin.clone()
     alive = torch.ones(env.count, dtype=torch.bool, device=env.device)
@@ -185,7 +185,7 @@ def rollout(task, bank, policy, delays, max_steps=None):
         fall = scored & ((height > task.cfg.terminations.height_limit) | (tilt > task.cfg.terminations.tilt_limit))
         fell |= fall
         alive &= ~fall
-        history = history_step(history, proprio(current, action, task.neutral))
+        history = history_step(history, task.proprio(current, action))
         previous_action = action
         frame = next_frame
         if len(values) == 1024:
@@ -398,9 +398,10 @@ def main():
         mode, _, path = args.head_hand.partition(":")
         if (mode == "reference" and path) or (mode == "decoder" and not path) or mode not in ("reference", "decoder"):
             parser.error("--head-hand expects reference or decoder:<head_hand.pt>")
-        args.settings += ["task.action.head_hand="+json.dumps(mode),
-                          "task.action.head_hand_checkpoint="+json.dumps(str(Path(path).resolve()) if path else None),
-                          "task.action.head_hand_checkpoint_sha256="+json.dumps(sha(path) if path else None)]
+        args.settings.append("task.action.head_hand="+json.dumps(mode))
+        if mode == "decoder" or not config.task.observations.head_hand_conditioning:
+            args.settings += ["task.action.head_hand_checkpoint="+json.dumps(str(Path(path).resolve()) if path else None),
+                              "task.action.head_hand_checkpoint_sha256="+json.dumps(sha(path) if path else None)]
     config = overrides(config, args.settings)
     checkpoint, selection = select_checkpoint(args.run, args.checkpoint)
     roles = source_roles(index, config, digest)

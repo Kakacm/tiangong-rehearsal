@@ -138,3 +138,80 @@ def test_measured_lag_and_counterfactual_identity():
     bank = dict(q=q, bp=bp, br=br, c=c, cr=cr, tips=t, wrist=wrist)
     terms = tracking_terms(q,bp,br,c,cr,t,bank,torch.arange(3))
     assert max(float(x.abs().max()) for x in terms) < .001
+
+
+def test_v5_history_and_zero_padded_body_policy():
+    from tiangong_rehearsal.tracking.models.sonic import BodySonic
+    from tiangong_rehearsal.tracking.runners.checkpoints import pad_body_controller
+    from tiangong_rehearsal.tracking.tasks.state import proprio, state
+
+    torch.manual_seed(447)
+    base = BodySonic(quantized=True, small=True)
+    model = BodySonic(quantized=True, small=True, head_hand_conditioning=True)
+    layer = model.control.module[0]
+    assert model.action_dim == 29 and model.proprio_dim == 121 and layer.in_features == 1314
+    assert torch.count_nonzero(layer.weight[:, model.base_inputs:]) == 0
+    original = base.state_dict()
+    padded = pad_body_controller(original, layer.in_features)
+    model.load_state_dict(padded)
+    assert torch.equal(layer.weight[:, :model.base_inputs], base.control.module[0].weight)
+    assert torch.count_nonzero(layer.weight[:, model.base_inputs:]) == 0
+
+    q, v = torch.randn(8,10,43), torch.randn(8,10,43)
+    previous, neutral = torch.randn(8,10,29), torch.randn(43)
+    R = torch.eye(3).expand(8,10,3,3)
+    vec = torch.randn(8,10,3)
+    s = state(vec, R, vec, vec, q, v)
+    v3 = proprio(s, previous, neutral)
+    history = proprio(s, previous, neutral, head_hand=True)
+    assert torch.equal(history[..., :93], v3)
+    assert torch.equal(history[..., 93:107], q[..., 29:]-neutral[29:])
+    assert torch.equal(history[..., 107:], .1*v[..., 29:])
+    hh = torch.randn(8,40,requires_grad=True)
+    ref = dict(q=q, qd=v, root_R=R, head_hand_tokens=hh)
+    expected = base.actor(ref, R[:,0], v3, None)
+    output = model.actor(ref, R[:,0], history, None)
+    torch.testing.assert_close(output, expected, rtol=0, atol=1e-6)
+    output.square().mean().backward()
+    assert hh.grad is None
+    assert layer.weight.grad[:, model.base_inputs:model.base_inputs+40].abs().sum() > 0
+    assert layer.weight.grad[:, model.base_inputs+40:].abs().sum() > 0
+
+
+def test_v5_body_fsq_matches_codes_and_retains_the_saturated_gradient():
+    import math
+
+    from tiangong_rehearsal.tracking.models.sonic import BodySonic
+
+    model = BodySonic(quantized=True, small=True, head_hand_conditioning=True)
+    logits = torch.tensor([-34., -20., -12., -3., 0., 3., 12., 20., 34.], requires_grad=True)
+    codes = model.code(logits)
+    assert torch.equal(codes, model.fsq.quantize(logits.detach()))
+    grad, = torch.autograd.grad(codes.sum(), logits)
+    half_range = 31 * 1.001 / 2
+    center = logits.detach().double() + math.atanh(0.5 / half_range)
+    expected = half_range / (16 * center.cosh().square())
+    torch.testing.assert_close(grad, expected.float(), rtol=5e-6, atol=0)
+    regular = logits.detach()[3:6].clone().requires_grad_()
+    library_grad, = torch.autograd.grad(model.fsq.quantize(regular).sum(), regular)
+    torch.testing.assert_close(grad[3:6], library_grad, rtol=5e-6, atol=0)
+
+
+def test_v5_from_scratch_and_relative_preset_round_trip():
+    from tiangong_rehearsal.tracking.config.load import load_run_config, run_config_dict
+    from tiangong_rehearsal.tracking.config.presets import BodyV3, run_preset
+    from tiangong_rehearsal.tracking.mdp.curriculum import Curriculum
+    from tiangong_rehearsal.tracking.mdp.manager import RewardManager
+
+    cfg = run_preset("body_v5")
+    assert load_run_config(run_config_dict(cfg)) == cfg
+    assert cfg.algo.warm_start is None and cfg.task.action.head_hand == "decoder"
+    assert cfg.task.observations.head_hand_conditioning and cfg.task.rewards == BodyV3().rewards
+    manager = RewardManager(cfg.task)
+    for start in (0, 2000):
+        curriculum = Curriculum(manager, start)
+        assert curriculum.apply(start) == dict(drift_limit=1., push_scale=.5)
+        assert curriculum.apply(start+1500) == dict(drift_limit=.75, push_scale=.75)
+        assert curriculum.apply(start+3000) == dict(drift_limit=.5, push_scale=1.)
+        assert manager.reward_max == 13.
+        curriculum.restore()

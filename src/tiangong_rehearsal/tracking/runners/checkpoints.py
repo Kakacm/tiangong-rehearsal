@@ -41,6 +41,15 @@ def warm_start(path, expected_sha):
     return checkpoint, parent, info
 
 
+def pad_body_controller(state, new_inputs):
+    """Keep the v3 controller columns in place. New head/hand inputs follow the original history."""
+    key = "control.module.0.weight"
+    old = state[key]
+    if old.ndim != 2 or new_inputs <= old.shape[1]:
+        raise ValueError("Expected a wider conditioned controller")
+    return state | {key: torch.nn.functional.pad(old, (0, new_inputs - old.shape[1]))}
+
+
 def load_warm_start(config, index_digest):
     if config.algo.warm_start is None:
         if config.algo.warm_start_sha256:
@@ -59,6 +68,20 @@ def load_warm_start(config, index_digest):
             raise ValueError(f"Warm-start model configuration differs for {key}")
     if config.task.action.mode == "passthrough" and saved.algo.context_dim != config.algo.context_dim:
         raise ValueError("Warm-start context_dim differs; a full controller must use its saved token layout")
+    conditioned = config.task.observations.head_hand_conditioning
+    if saved.task.observations.head_hand_conditioning and not conditioned:
+        raise ValueError("Cannot discard learned head/hand inputs on warm start")
+    if conditioned and not saved.task.observations.head_hand_conditioning:
+        from ..models.sonic import BODY, BODY_PROPRIO, HEAD_HAND_TOKEN_DIM, HISTORY, SLOT_DIM, TOKEN_SLOTS
+        from ..tasks.state import proprio_dim
+
+        key = "control.module.0.weight"
+        old_inputs = TOKEN_SLOTS*SLOT_DIM + HISTORY*BODY_PROPRIO
+        if weights["policy"][key].shape[1] != old_inputs:
+            raise ValueError("Parent body controller input width differs from its configuration")
+        new_inputs = TOKEN_SLOTS*SLOT_DIM + HISTORY*proprio_dim(BODY, True) + HEAD_HAND_TOKEN_DIM
+        weights["policy"] = pad_body_controller(weights["policy"], new_inputs)
+        receipt["zero_padded_controller_columns"] = new_inputs - old_inputs
     if parent["index_sha256"] != index_digest:
         raise ValueError("Warm-start reference index differs")
     return weights, parent, receipt

@@ -2,7 +2,7 @@
 
 import torch
 
-from ..tasks.state import history_step, proprio, split
+from ..tasks.state import history_step, split
 
 
 class PhysicalCollector:
@@ -16,7 +16,7 @@ class PhysicalCollector:
         self.reset_bin = self.frame.clone()
         self.human_branch = torch.zeros_like(lanes, dtype=torch.bool)
         self.previous_action = torch.zeros(env.count, task.action_dim, device=env.device)
-        self.history = torch.zeros(env.count, 10, 6 + 3 * task.action_dim, device=env.device)
+        self.history = torch.zeros(env.count, 10, task.proprio_dim, device=env.device)
         self.origin_xy = torch.zeros(env.count, 2, device=env.device)
         self.episode_steps = self.frame.clone()
         self.episode_return = torch.zeros(env.count, device=env.device)
@@ -37,7 +37,7 @@ class PhysicalCollector:
         self.task.reset_pose(self.bank, frame, ids)
         current = self.task.read()[ids]
         self.origin_xy[ids] = current[:, :2]
-        self.history[ids] = proprio(current, self.previous_action[ids], self.task.neutral)[:, None]
+        self.history[ids] = self.task.proprio(current, self.previous_action[ids])[:, None]
 
     @torch.no_grad()
     def step(self, policy, noise, log_std=None, reward_terms=None):
@@ -85,7 +85,7 @@ class PhysicalCollector:
                 reward_terms.setdefault(key, []).append(value.mean())
         end = self.bank.ends[self.clip]
         done = fall | (frame + 1 >= end)
-        self.history = history_step(history, proprio(successor, action, self.task.neutral))
+        self.history = history_step(history, self.task.proprio(successor, action))
         self.previous_action = action.clone()
         self.frame = frame + 1
         self.episode_return += reward * (0.99**self.episode_steps)

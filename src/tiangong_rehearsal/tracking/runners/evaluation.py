@@ -3,7 +3,7 @@
 import torch
 
 from ..env import draw_delays
-from ..tasks.state import history_step, proprio, split
+from ..tasks.state import history_step, split
 from .evaluation_metrics import EvaluationMetrics
 
 
@@ -29,7 +29,7 @@ def evaluate(task, bank, policy, seed, horizon, record=False, trace=False, quali
     task.reset_pose(bank, frame, lanes)
     current = task.read()
     previous_action = torch.zeros(env.count, task.action_dim, device=env.device)
-    history = proprio(current, previous_action, task.neutral)[:, None].expand(-1, 10, -1).clone()
+    history = task.proprio(current, previous_action)[:, None].expand(-1, 10, -1).clone()
     alive = torch.ones(env.count, dtype=torch.bool, device=env.device)
     duration = torch.zeros(env.count, device=env.device)
     returns = torch.zeros(env.count, device=env.device)
@@ -68,7 +68,7 @@ def evaluate(task, bank, policy, seed, horizon, record=False, trace=False, quali
         duration += alive
         metrics.observe(current, actual, next_frame, hand, alive, contact)
         alive &= ~fall
-        history = history_step(history, proprio(current, action, task.neutral))
+        history = history_step(history, task.proprio(current, action))
         previous_action = action
         frame = next_frame
     result = metrics.summarize(returns, duration, alive, trace)

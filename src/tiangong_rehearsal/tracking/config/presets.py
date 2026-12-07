@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field, replace
 
+from ... import paths
 from ..mdp import rewards as r
 from .curriculum import CurriculumCfg, Schedule
 from .run import AlgoCfg, EvalCfg, RunConfig
@@ -131,6 +132,15 @@ class BodyV4(BodyV3):
 
 
 @dataclass(eq=False)
+class BodyV5(BodyV4):
+    action: ActionCfg = field(default_factory=lambda: ActionCfg(
+        "body", "decoder", str(paths.DATA / "tracking/head_hand/tokenizer_v1/head_hand.pt")))
+    observations: ObservationCfg = field(default_factory=lambda: ObservationCfg(True, 1.5, head_hand_conditioning=True))
+    curriculum: CurriculumCfg = field(default_factory=lambda: CurriculumCfg(
+        drift_limit=Schedule(1.0, 0.5, 0, 3000, "cosine"), push_scale=Schedule(0.5, 1, 0, 3000), relative=True))
+
+
+@dataclass(eq=False)
 class PassthroughV1(BodyV1):
     action: ActionCfg = field(default_factory=lambda: ActionCfg("passthrough"))
     rewards: dict = field(default_factory=lambda: body_common() | fingers_camera() | standing(31, "pseudo_huber100"))
@@ -142,7 +152,7 @@ class PassthroughV2(BodyV2):
     rewards: dict = field(default_factory=lambda: body_common() | fingers_camera() | standing_v2(31) | planted())
 
 
-TASKS = {"body_v1": BodyV1, "body_v2": BodyV2, "body_v3": BodyV3, "body_v4": BodyV4, "passthrough_v1": PassthroughV1}
+TASKS = {"body_v1": BodyV1, "body_v2": BodyV2, "body_v3": BodyV3, "body_v4": BodyV4, "body_v5": BodyV5, "passthrough_v1": PassthroughV1}
 
 _BODY = AlgoCfg(fsq=True, full_width=True)
 _LATE_BODY = (replace(_BODY, lr_decay_start=10000), EvalCfg(long_eval_steps=1500))
@@ -151,6 +161,7 @@ RUN_SETTINGS = {
     "body_v2": _LATE_BODY,
     "body_v3": _LATE_BODY,
     "body_v4": _LATE_BODY,
+    "body_v5": _LATE_BODY,
     "passthrough_v1": (AlgoCfg(full_width=True, hand_geometry="retarget", hand_weight=1000, context_dim=32), EvalCfg()),
 }
 

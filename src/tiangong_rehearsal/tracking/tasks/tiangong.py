@@ -13,7 +13,7 @@ from ..mdp.manager import RewardManager
 from .kinematics import CollisionProxy, Kinematics, mesh_points, wrist_points
 from .reference_bank import ReferenceMotionBank
 from .rewards import imagined_actor_reward
-from .state import rot, split, state
+from .state import proprio, proprio_dim, rot, split, state
 
 
 def sole_corners(fk):
@@ -46,7 +46,7 @@ class TrackingTask:
         self.device = env.device
         self.tokenizer = None
         self.tokenizer_sha = None
-        if cfg.action.head_hand == "decoder":
+        if cfg.action.head_hand == "decoder" or cfg.observations.head_hand_conditioning:
             from ..models.head_hand import load_tokenizer
             path = cfg.action.head_hand_checkpoint
             self.tokenizer_sha = sha(path)
@@ -133,11 +133,18 @@ class TrackingTask:
     def fall_penalty(self):
         return self.cfg.fall_penalty
 
+    @property
+    def proprio_dim(self):
+        return proprio_dim(self.action_dim, self.cfg.observations.head_hand_conditioning)
+
+    def proprio(self, state, action):
+        return proprio(state, action, self.neutral, self.cfg.observations.head_hand_conditioning)
+
     def reference_bank(self, spans):
         return ReferenceMotionBank(spans, self.fk, self.device, self.action_mode, self.reward_max, self.tokenizer)
 
     def drive_command(self, action, offset, bank, next_frame, window, hand):
-        if self.tokenizer is not None:
+        if self.cfg.action.head_hand == "decoder":
             return self.action.command(action, offset, head_hand_commands=window["head_hand_commands"])
         target = bank.arr["q"][next_frame] if self.needs_reference else None
         return self.command(action, offset, target, hand)

@@ -38,6 +38,8 @@ class TaskCfg:
 
     def __post_init__(self):
         self.curriculum.validate(self.rewards, self.terminations)
+        if self.observations.head_hand_conditioning and (self.action.mode != "body" or not self.action.head_hand_checkpoint):
+            raise ValueError("Head/hand conditioning requires body control and a tokenizer checkpoint")
         if not isfinite(self.fall_penalty) or self.fall_penalty < 0:
             raise ValueError("Fall penalty must be finite and nonnegative")
         if "fall_event" in self.rewards:

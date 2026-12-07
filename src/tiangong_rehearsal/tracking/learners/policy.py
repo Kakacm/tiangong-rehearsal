@@ -8,7 +8,7 @@ from torch import Tensor
 from ..distributed import optimizer_step
 from ..models.dynamics import mlp
 from ..tasks.domain_randomization import draw_push
-from ..tasks.state import DT, critic_observation, history_step, proprio, split
+from ..tasks.state import DT, critic_observation, history_step, split
 from ...third_party.supermimic import learner_utils
 from .replay_buffer import scheduled_actions
 
@@ -117,7 +117,7 @@ class ActorCriticPolicyLearner:
                 older = torch.cat((last_command.unsqueeze(-2), older[..., :-1, :]), -2)
             push = imagined_push(start["timer"], step, generator, self.task.reward_manager.push_scale)
             successor = self.dynamics.step(current, applied, start["context"], push)
-            history = history_step(history, proprio(successor, action, self.task.neutral))
+            history = history_step(history, self.task.proprio(successor, action))
             states.append(successor)
             actions.append(action)
             auxiliary.append(sum(losses[key] * weight for key, weight in self.policy.aux_weights.items()))

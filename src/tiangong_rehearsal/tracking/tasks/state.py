@@ -39,13 +39,18 @@ def invariant(s):
     return torch.cat((p[..., 2:3], -R[..., 2, :], matvec(R.mT, v), matvec(R.mT, w) * 0.25, q, qd * 0.1), -1)
 
 
-def proprio(s, prev, neutral):
-    """Only RL-controlled axes enter the actor history. All 43 drives remain in the world model."""
+def proprio_dim(action_dim, head_hand=False):
+    return 6 + 3 * action_dim + (28 if head_hand else 0)
+
+
+def proprio(s, prev, neutral, head_hand=False):
+    """Actor history frame with optional measured neck and finger positions and velocities."""
     _, R, _, w, q, qd = split(s)
     n = prev.shape[-1]
-    return torch.cat(
-        (-R[..., 2, :], matvec(R.mT, w) * 0.25, q[..., :n] - neutral[:n], qd[..., :n] * 0.1, prev), -1
-    )
+    parts = [-R[..., 2, :], matvec(R.mT, w) * 0.25, q[..., :n] - neutral[:n], qd[..., :n] * 0.1, prev]
+    if head_hand:
+        parts.extend((q[..., 29:] - neutral[29:], 0.1 * qd[..., 29:]))
+    return torch.cat(parts, -1)
 
 
 def history_step(h, obs):

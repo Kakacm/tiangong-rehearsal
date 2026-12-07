@@ -117,6 +117,7 @@ class TrackingRunner:
                 "history": 10,
                 "proprio": self.policy.proprio_dim,
                 "latent": self.policy.token_dim,
+                "head_hand_token": getattr(self.policy, "head_hand_token_dim", 0),
                 "context_per_slot": getattr(self.policy, "context_dim", 32),
                 "hand_per_slot": 16 if self.task.action_mode == "passthrough" else 0,
                 "rl_actions": self.policy.action_dim,

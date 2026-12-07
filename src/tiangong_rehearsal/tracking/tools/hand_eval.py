@@ -14,7 +14,7 @@ from ..tasks.domain_randomization import DomainRandomization
 from ..models.sonic import policy_from_config
 from ..tasks.kinematics import wrist_points
 from ..tasks.reference_bank import pick_records
-from ..tasks.state import history_step, matvec, proprio, rot, split
+from ..tasks.state import history_step, matvec, rot, split
 from ..config.load import load_run_config
 from ..tasks.tiangong import TrackingTask
 
@@ -61,7 +61,7 @@ def replay(task, bank, policy, tiles, seed, direct, continuous=False):
     s = task.read()
     start_xy = s[:, :2].clone()
     old = s.new_zeros(e.count, task.action_dim)
-    hist = proprio(s, old, task.neutral)[:, None].expand(-1, 10, -1).clone()
+    hist = task.proprio(s, old)[:, None].expand(-1, 10, -1).clone()
     alive = torch.ones_like(f, dtype=torch.bool)
     fields = {}
     hand = [e.drives.index(n) for n in HAND]
@@ -108,7 +108,7 @@ def replay(task, bank, policy, tiles, seed, direct, continuous=False):
             fields.setdefault(name, []).append(value[:active_lanes].reshape(branches, k, *value.shape[1:]).clone())
         alive = alive & ~stop
         f = next_f
-        hist = history_step(hist, proprio(s, a, task.neutral))
+        hist = history_step(hist, task.proprio(s, a))
     return {n:torch.stack(v).cpu().numpy() for n,v in fields.items()}
 
 
