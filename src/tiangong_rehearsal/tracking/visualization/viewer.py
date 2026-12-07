@@ -45,7 +45,7 @@ def view_clip(clip):
             while not events.empty():
                 key = events.get()
                 if key in (glfw.KEY_1,glfw.KEY_2,glfw.KEY_3):
-                    track = key-glfw.KEY_1
+                    track = min(key-glfw.KEY_1,len(clip.tracks)-1)
                     focus_changed |= hands
                 elif key==glfw.KEY_SPACE:
                     playing = not playing
@@ -70,11 +70,11 @@ def view_clip(clip):
                     mj.mj_forward(clip.model,clip.data)
                     viewer.user_scn.ngeom = 0
                     clip.decorate(viewer.user_scn,frame,track)
-                label = ("Retarget reference","Robot encoder","Human encoder")[track]
+                label = {"reference":"Retarget reference","robot":"Robot encoder","human":"Human encoder"}[clip.tracks[track]]
                 viewer.set_texts((None,None,f"{clip.stem}  |  {label}\n"
                                   f"{frame*clip.dt:.2f} s   {speed:g}x   {'Playing' if playing else 'Paused'}\n"
                                   "Space: play/pause    [ / ]: step    H: hands    S: speed\n"
-                                  "1: reference    2: robot    3: human    Drag: rotate    Scroll: zoom",None))
+                                  "    ".join(f"{i+1}: {t}" for i,t in enumerate(clip.tracks))+"    Drag: rotate    Scroll: zoom",None))
                 viewer.sync()
                 if shown is None:
                     print(f"Local MuJoCo viewer ready: {clip.stem}, frame {frame}, track {label}",flush=True)

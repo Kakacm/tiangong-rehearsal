@@ -46,7 +46,8 @@ class Clip:
             if not 0 <= index < len(metadata["heldout"]):
                 raise ValueError(f"Choose a clip from 1 to {len(metadata['heldout'])}")
             self.held = metadata["heldout"][index]
-            self.completed = [metadata["metrics"][b]["episodes"][index]["finished"] for b in ("robot","human")]
+            self.tracks = metadata.get("order",["reference","robot","human"])
+            self.completed = [metadata["metrics"][b]["episodes"][index]["finished"] for b in self.tracks[1:]]
             self.asset_sha = metadata["asset_sha256"]
             self.checkpoint_sha = metadata["checkpoint_sha256"]
             self.clock = z["timestamp_ns"][:,index]
@@ -135,8 +136,11 @@ class Clip:
     def source_images(self):
         rows = json.loads((DATA/"training.json").read_bytes())["episodes"]
         source = next(row for row in rows if (Path(row["report"]).parent/row["archive"]).as_posix()==self.held["archive"])
-        if source["source_id"]!=self.held["source"] or source["split"]!="eval":
+        if source["source_id"]!=self.held["source"] or source["split"]!=self.held["split"]:
             raise ValueError("Head-camera source differs from evaluation manifest")
+        if not Path(source["head_video"]).exists():
+            print(f"Head video unavailable, rendering without it: {source['head_video']}",flush=True)
+            return None
         return read_rgb(source["head_video"],self.pts[1:],source["video_time_base"],W,H)
 
 
@@ -148,7 +152,10 @@ def render_clip(job):
     draw = ImageDraw.Draw(base)
     body, title = font(17), font(21)
     draw.text((14,4),"天工 43 路闭环跟踪",font=title,fill="white")
-    for n,label in enumerate(("Human-1M 头部相机","天工 retarget 参考","天工编码器 · 实际执行","人侧编码器 · 实际执行")):
+    if images is None:
+        draw.text((W//2,HEADER+LABEL+H//2),"头部视频不可用",font=title,anchor="mm",fill=(120,138,148))
+    names = {"robot":"天工编码器 · 实际执行","human":"人侧编码器 · 实际执行"}
+    for n,label in enumerate(("Human-1M 头部相机","天工 retarget 参考",*(names[t] for t in clip.tracks[1:]))):
         draw.text((W*(n%2)+14,HEADER+(n//2)*(H+LABEL)+3),label,font=body,fill="white")
     bottom = SIZE[1]-FOOT
     draw.text((14,bottom+4),"十字  参考指尖",font=body,fill=(255,179,68))
@@ -169,8 +176,9 @@ def render_clip(job):
                           font=body,anchor="ra",fill=(220,228,233))
                 draw.text((SIZE[0]-14,bottom+4),f"源帧 {clip.source_frames[t]}     控制步 {t}/{clip.n}",
                           font=body,anchor="ra",fill=(203,213,221))
-                frame.paste(Image.fromarray(images[t-1]),(0,HEADER+LABEL))
-                for track in range(3):
+                if images is not None:
+                    frame.paste(Image.fromarray(images[t-1]),(0,HEADER+LABEL))
+                for track in range(len(clip.tracks)):
                     tile = track+1
                     x,y = W*(tile%2),HEADER+(tile//2)*(H+LABEL)
                     clip.set_pose(t,track)

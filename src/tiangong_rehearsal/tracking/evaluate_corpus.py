@@ -30,7 +30,15 @@ METRICS = (
     "axis_deg",
     "wrist_camera_mm",
     "planar_speed_mps",
+    "left_tip_camera_mm",
+    "right_tip_camera_mm",
+    "left_arm_rms_deg",
+    "right_arm_rms_deg",
+    "left_leg_rms_deg",
+    "right_leg_rms_deg",
+    "clearance_mm",
 )
+SIDES = {"left_arm": slice(15, 22), "right_arm": slice(22, 29), "left_leg": slice(0, 6), "right_leg": slice(6, 12)}
 ROLES = ("heldout", "long_heldout", "train", "eval_split", "unused")
 ELAPSED_S = (5, 10, 30, 60, 120, 300)
 NEAR_START_MM = 50
@@ -134,7 +142,10 @@ def rollout(task, bank, policy, delays, max_steps=None):
         position, rotation, velocity, _, joints, _ = split(current)
         p, R = task.actual_fk()
         bp, br = p[:, body], R[:, body]
-        camera, camera_rotation, _ = task.fk.observations(p, R)
+        camera, camera_rotation, tips = task.fk.observations(p, R)
+        tip_mm = 1000 * (tips - ref["tips"][next_frame]).norm(dim=-1).mean(-1)
+        joint_error = joints[:, :29] - ref["q"][next_frame][:, :29]
+        side_rms = [torch.rad2deg(joint_error[:, axes].square().mean(-1).sqrt()) for axes in SIDES.values()]
         ref_bp, ref_br = ref["bp"][next_frame], ref["br"][next_frame]
         local = (bp - bp[:, :1]) @ br[:, 0]
         ref_local = (ref_bp - ref_bp[:, :1]) @ ref_br[:, 0]
@@ -154,6 +165,10 @@ def rollout(task, bank, policy, delays, max_steps=None):
                     ),
                     1000 * (wrist - ref_wrist).norm(dim=-1).mean(-1),
                     velocity[:, :2].norm(dim=-1),
+                    tip_mm[:, 0],
+                    tip_mm[:, 1],
+                    *side_rms,
+                    1000 * task.proxy.distance(p, R),
                 ),
                 -1,
             )[:spans]
@@ -203,6 +218,7 @@ def span_rows(manifest, roles, values, scored, fell, path, planned):
             path_m=float(path[i]),
             straightness=final_drift / 1000 / float(path[i]) if path[i] > 1e-3 else 0.0,
             near_start_ratio=float((series[:, drift] < NEAR_START_MM).mean()),
+            contact_ratio=float((series[:, METRICS.index("clearance_mm")] < 0).mean()),
         )
         for k, name in enumerate(METRICS):
             row[f"{name}_mean"] = float(series[:, k].mean())
@@ -311,6 +327,7 @@ def summarize(rows, frames, frame_roles, traces):
             step_ratio=sum(rows[i]["steps"] for i in members) / planned,
             near_start_ratio=float((drift[mask] < NEAR_START_MM).mean()),
             beyond_limit_ratio=float((drift[mask] > DRIFT_LIMIT_MM).mean()),
+            contact_ratio=float((frames[mask, METRICS.index("clearance_mm")] < 0).mean()),
             frames=describe(frames[mask]),
             drift_at=elapsed,
         )
@@ -416,6 +433,10 @@ def main():
                 axis_deg="head-camera optical axis angle",
                 wrist_camera_mm="mean of both wrist position errors in each body's own head-camera frame",
                 planar_speed_mps="pelvis horizontal speed",
+                left_tip_camera_mm="mean of thumb and index tip errors in each body's own head-camera frame",
+                right_tip_camera_mm="as left_tip_camera_mm for the right hand; tips are compared on every frame",
+                left_arm_rms_deg="RMS over the 7 left arm joints; likewise right_arm, left_leg and right_leg",
+                clearance_mm="arm/hand to torso collision-proxy distance, negative when overlapping",
             ),
             roles=summary,
         ),
@@ -430,6 +451,13 @@ def main():
             f"near start {data['near_start_ratio']:.1%}  drift P95 {frames_summary['drift_mm']['p95']:.0f} mm  "
             f"local body P95 {frames_summary['body_local_mm']['p95']:.1f} mm  "
             f"joints P50 {frames_summary['joint_rms_deg']['p50']:.2f} deg"
+        )
+        print(
+            f"{'':13s} tips L/R P95 {frames_summary['left_tip_camera_mm']['p95']:.0f}/"
+            f"{frames_summary['right_tip_camera_mm']['p95']:.0f} mm  arms L/R P50 "
+            f"{frames_summary['left_arm_rms_deg']['p50']:.1f}/{frames_summary['right_arm_rms_deg']['p50']:.1f} deg  "
+            f"legs L/R P50 {frames_summary['left_leg_rms_deg']['p50']:.1f}/"
+            f"{frames_summary['right_leg_rms_deg']['p50']:.1f} deg  arm-torso overlap {data['contact_ratio']:.1%}"
         )
 
 

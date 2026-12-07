@@ -16,12 +16,12 @@ button{cursor:pointer;margin:0}button:hover,select:hover{border-color:#70b9b3}bu
 video{display:block;width:100%;max-height:78vh;background:#10171c;border:1px solid #34434c}small{display:block;margin-top:7px}
 @media(max-width:600px){main{padding:12px}h1{font-size:20px}nav{gap:7px}label{font-size:13px}select,button{padding:4px}}
 </style>
-<main><header><h1>天工闭环回放</h1><span>43 路连续策略 · 第 30,000 轮</span></header>
+<main><header><h1>天工闭环回放</h1><span>43 路闭环策略</span></header>
 <nav aria-label="回放控制">
 <label>留出片段 <select id="clip"></select></label>
 <label>相对仿真原速 <select id="speed"><option value="1">0.2×</option><option value="2.5">0.5×</option><option value="5">1×</option></select></label>
 <button id="back" type="button">上一帧</button><button id="next" type="button">下一帧</button></nav>
-<video id="movie" controls loop playsinline preload="auto" aria-label="原始头部画面、参考和两路实际执行的同步视频"></video>
+<video id="movie" controls loop playsinline preload="auto" aria-label="原始头部画面、参考和实际执行的同步视频"></video>
 <small>暂停时用左右方向键逐帧查看。每帧对应 20 ms 的仿真运动。</small>
 <p id="error" role="alert" hidden></p></main>
 <script type="application/json" id="clips">CLIP_DATA</script>
