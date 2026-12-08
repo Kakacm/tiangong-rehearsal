@@ -18,6 +18,7 @@ from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
 )
 
+from ..configs.schema import upgrade_visual_config
 from ..contracts.deploy_contract import DeployContract
 from .distributed import bare
 
@@ -102,6 +103,7 @@ def read_checkpoint(directory, contract):
         raise ValueError("Unsupported training checkpoint schema")
     if contract is not None:
         contract.verify(DeployContract(**state["contract"]))
+        upgrade_visual_config(state["config"])
     elif state["contract"] is not None:
         raise ValueError("Expected a SONIC alignment checkpoint")
     return state

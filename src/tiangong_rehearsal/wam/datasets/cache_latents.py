@@ -26,6 +26,9 @@ def cache_identity(cfg, sonic):
     codec = cfg.codec
     vae_path = Path(codec.vae_path).expanduser()
     vae_source = vae_path / "vae" if (vae_path / "vae").is_dir() else codec.vae_path
+    grid = asdict(cfg.grid)
+    if grid["dt_future_vis_ms"] == grid["dt_vis_ms"]:
+        del grid["dt_future_vis_ms"]  # Uniform clocks retain the original cache identity.
     return dict(
         version=2,
         dataset=cfg.data.manifest_sha256,
@@ -36,7 +39,7 @@ def cache_identity(cfg, sonic):
         sonic=sonic.body_sha256,
         head_hand=sonic.head_hand_sha256,
         unified=sonic.unified_sha256,
-        grid=asdict(cfg.grid),
+        grid=grid,
         bridge=codec.bridge_mode,
         crop_ratio=cfg.train.crop_ratio,
         crop_seed=cfg.train.seed,

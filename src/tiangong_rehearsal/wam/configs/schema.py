@@ -57,7 +57,10 @@ def _typed(kind, value, key):
 
 
 def load_config(kind, path, overrides=()):
-    data = _merge(asdict(kind()), _read(path))
+    settings = _read(path)
+    if kind is WAMExperimentConfig:
+        upgrade_visual_config(settings)
+    data = _merge(asdict(kind()), settings)
     for setting in overrides:
         name, sep, raw = setting.partition("=")
         if not sep:
@@ -76,12 +79,13 @@ def load_config(kind, path, overrides=()):
 class GridConfig:
     dt_ns: int = 20_000_000
     horizon: int = 50
-    dt_vis_ms: int = 125
+    dt_vis_ms: int = 200
     future_frames: int = 8
     height: int = 224
     width: int = 320
     history: int = 5
     done_ns: int = 100_000_000
+    dt_future_vis_ms: int = 125
 
     def __post_init__(self):
         if (
@@ -89,12 +93,23 @@ class GridConfig:
             or self.horizon not in (50, 80)
             or self.history != 5
             or self.dt_vis_ms not in (125, 200)
+            or self.dt_future_vis_ms not in (125, 200)
             or self.future_frames not in (4, 8)
             or min(self.height, self.width) <= 0
             or self.height % 32
             or self.width % 32
         ):
             raise ValueError("Invalid WAM control or visual grid")
+
+
+def upgrade_visual_config(settings):
+    """Preserve the shared clock and implicit three camera slots of older recipes."""
+    grid = settings.get("grid")
+    if isinstance(grid, dict) and "dt_vis_ms" in grid and "dt_future_vis_ms" not in grid:
+        grid["dt_future_vis_ms"] = grid["dt_vis_ms"]
+        model = settings.setdefault("model", {})
+        if isinstance(model, dict):
+            model.setdefault("max_views", 3)
 
 
 @dataclass
@@ -122,7 +137,7 @@ class ModelConfig:
     layers: int = 30
     heads: int = 12
     ffn_dim: int = 8960
-    max_views: int = 3
+    max_views: int = 4
     time_dim: int = 256
     state_tokens: int = 2
     kf_motion_tokens: int = 2

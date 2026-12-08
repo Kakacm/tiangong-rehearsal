@@ -55,7 +55,7 @@ scripts/server_check.sh --gpu 0                                   # 新服务器
 
 ## Unified SONIC 和 Tiangong WAM
 
-S0 使用冻结的 `body_v5` 和头手分词器。S1 在默认的 78 维连续空间生成 50 个控制步，服务器与客户端交换原生 104 维 SONIC 包。训练、离线评估和 Newton 闭环共用预测器的策略与世界解码路径。控制时钟为 50 Hz，默认视频时钟为 8 Hz。[实现规范](docs/wam_sonic_implementation_spec.md)
+S0 使用冻结的 `body_v5` 和头手分词器。S1 在默认的 78 维连续空间生成 50 个控制步，服务器与客户端交换原生 104 维 SONIC 包。训练、离线评估和 Newton 闭环共用预测器的策略与世界解码路径。控制频率为 50 Hz。默认每路相机以 5 Hz 取过去 0.8 秒的 5 帧，最多 4 路。世界模型以 8 Hz 预测未来 1 秒的 8 帧。切换历史采样频率时，须按新配置重建窗口索引和潜变量缓存。[实现规范](docs/wam_sonic_implementation_spec.md)
 
 ### 数据与权重
 

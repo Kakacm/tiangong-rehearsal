@@ -40,6 +40,8 @@ class WAMObservationBatch(TensorBatch):
     def validate(self, cfg):
         g, c = cfg.grid, cfg.codec
         b, v = self.view_mask.shape
+        if not 1 <= v <= cfg.model.max_views:
+            raise ValueError(f"Expected 1 to {cfg.model.max_views} camera slots, got {v}")
         length = self.instruction_emb.shape[1]
         tensor("anchor_ns", self.anchor_ns, (b,), torch.int64)
         tensor("view_mask", self.view_mask, (b, v), torch.bool)

@@ -80,13 +80,10 @@
 ### 2.1 Timing & Frequency Contract (Locked)
 - **SONIC `S0` Control Clock**: `50 Hz` (`DT_NS = 20_000_000` ns = `20 ms`), `4 x 5 ms` substeps (`200 Hz` Newton / `1000 Hz` hardware PD).
 - **WAM `S1` Action Trunk**: `H = 50` steps at `50 Hz` = **`1.00 s`** lookahead (`1:1` tick alignment with `S0`, zero token interpolation; configurable to `H = 80` for `1.60 s`).
-- **Visual Observation History**: `T_obs = 5` RGB frames sampled causally at `5 Hz` (`t_0 - 0.8s, -0.6s, -0.4s, -0.2s, t_0`) -> `Wan 2.2 VAE` causal encode -> `T_obs_lat = 2` latent frames per camera view.
-- **Visual Future Rollout**: `T_fut = 5` RGB frames over `(t_0 + 0.2s .. t_0 + 1.0s]` at `5 Hz` (encoded causally with history as `4` new frames `(t_0+0.25s..t_0+1.0s]` or `1–2` future latent frames matching `Wan 2.2` `4x` temporal stride: specifically concatenate `5` history frames + `4` future frames at `5 Hz` = `9` frames `[t_0 - 0.8s .. t_0 + 0.8s]` or `5 + 8 = 13` frames -> `Wan 2.2` causal VAE produces `2` context latent frames + `1` (for `+4` frames, `0.8 s`) or `2` (for `+8` frames, `1.6 s`; at `6 Hz` `5 + 4` or at `5 Hz` `5 + 4 = 9` frames) future latent frames **with zero temporal boundary artifact**!).
-  - **Exact Wan 2.2 Causal Frame Rule**: Causal Wan VAE requires `1 + 4 * k` RGB frames. Therefore:
-    - Context clip: `5` frames (`k=1` -> `2` latent frames) at `dt_vis = 0.20 s` (`[-0.8s, -0.6s, -0.4s, -0.2s, 0.0s]`).
-    - Full training clip for World Decoder: `9` frames (`k=2` -> `3` latent frames: first `2` = exact causal context latents, `3rd` = future `0.2s..0.8s` latent) OR `13` frames at `dt_vis = 0.125 s` (`8 Hz`: `5` history `[-0.5s..0.0s]` + `8` future `[+0.125s..+1.000s]` -> `2` context latents + `2` future latents covering the **exact `1.00 s` = `50`-tick SONIC horizon**!).
-    - **Locked Default (`8 Hz` visual grid for exact `1.0 s` alignment)**: `dt_vis = 125_000_000` ns (`8 Hz`, i.e., every `6.25` SONIC ticks / `125 ms`): `5` history frames (`[-0.500s, -0.375s, -0.250s, -0.125s, 0.000s]`, `2` Wan latents) + `8` future frames (`[+0.125s .. +1.000s]`, `2` Wan latents). Both `dt_vis_ms=125` (`8 Hz`, `1.0 s`) and `dt_vis_ms=200` (`5 Hz`, GR00T 2 `0.8s/1.6s`) are config-selectable; causal `1 + 4k` assertion is enforced in `WanVideoVAE`.
-    - Keyframe image: single RGB frame at $t_{\text{kf}} = b_k - 1$ (`[B, V, 1, 3, 224, 320]`) -> `Wan 2.2 VAE` single-frame encode (`k=0` -> `1` latent frame `[B, V, 1, C_vae, 14, 20]`).
+- The default observation uses five `224 x 320` RGB frames per camera at `grid.dt_vis_ms = 200`. Target offsets are `[-800, -600, -400, -200, 0] ms` relative to the control anchor. Each sample takes the most recent captured frame at or before its target. Up to four camera slots are available, with a stable slot order and a `view_mask` for absent cameras.
+- The world decoder predicts eight future frames at `grid.dt_future_vis_ms = 125`. Their target offsets are `[125, 250, 375, 500, 625, 750, 875, 1000] ms`. This covers the one-second control plan.
+- The causal Wan 2.2 VAE encodes the five history frames followed by the eight future frames in presentation order. The `13 = 1 + 4 * 3` clip yields two context latents and two future latents. The subtask keyframe is encoded independently from one RGB frame.
+- Checkpoints and caches bind the sampling grid. Regenerate the QC window index and latent cache when switching from an 8 Hz observation to the longer 5 Hz history.
 
 ### 2.2 Strict Tensor Schema
 
@@ -318,7 +315,7 @@ src/tiangong_rehearsal/
     │   ├── manifest.py            # Snapshot SHA-256 verification, norm stats, window QC index
     │   ├── subtask_keyframe.py    # Pure functions binding t_0 -> active subtask k end (b_k - 1) & progress
     │   ├── cache_latents.py       # Distributed CLI pre-computing Wan2.2 + Reason2 + SONIC latents
-    │   └── episode_dataset.py     # Causal 50Hz/8Hz slicer, mixture sampler, stateful DataLoader cursor
+    │   └── episode_dataset.py     # Causal camera and 50 Hz control slicer, mixture sampler, DataLoader cursor
     ├── models/
     │   ├── __init__.py
     │   ├── attention_mask.py      # 4-group causal block mask [Obs -> KF -> Act -> World]

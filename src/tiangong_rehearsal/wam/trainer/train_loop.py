@@ -136,7 +136,9 @@ def main():
                 if run:
                     metrics.update(
                         keyframe=wandb.Image(keyframe[0, 0, 0].permute(1, 2, 0).cpu().numpy()),
-                        future=wandb.Video(future[0, 0].cpu().numpy(), fps=1000 / cfg.grid.dt_vis_ms, format="mp4"),
+                        future=wandb.Video(
+                            future[0, 0].cpu().numpy(), fps=1000 / cfg.grid.dt_future_vis_ms, format="mp4"
+                        ),
                     )
             if run:
                 run.log(metrics, step=engine.step)

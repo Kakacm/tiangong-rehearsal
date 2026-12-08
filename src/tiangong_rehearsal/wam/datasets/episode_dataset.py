@@ -78,10 +78,26 @@ def unflatten_batch(data):
 def collate_windows(windows):
     parts = [flatten_batch(w) for w in windows]
     length = max(d["obs.instruction_mask"].shape[1] for d in parts)
+    views = max(d["obs.view_mask"].shape[1] for d in parts)
+    camera_fields = (
+        "obs.view_mask",
+        "obs.images",
+        "obs.vis_latent",
+        "has_kf_vis",
+        "kf_vis_latent",
+        "has_fut_vis",
+        "fut_vis_latent",
+    )
     for d in parts:
         pad = length - d["obs.instruction_mask"].shape[1]
         d["obs.instruction_mask"] = F.pad(d["obs.instruction_mask"], (0, pad))
         d["obs.instruction_emb"] = F.pad(d["obs.instruction_emb"], (0, 0, 0, pad))
+        missing = views - d["obs.view_mask"].shape[1]
+        if missing:
+            for name in camera_fields:
+                if name in d:
+                    x = d[name]
+                    d[name] = torch.cat((x, x.new_zeros((x.size(0), missing, *x.shape[2:]))), dim=1)
     if any(d.keys() != parts[0].keys() for d in parts):
         raise ValueError("Incompatible observation representations in one batch")
     return unflatten_batch({k: torch.cat([d[k] for d in parts]) for k in parts[0]})
@@ -277,7 +293,7 @@ class WAMEpisodeDataset(Dataset):
         robot_ok = raw.get("robot_motion_ok", present)
         window_rows = (tick[:, None] + 5 * torch.arange(10)).clamp_max(len(present) - 1)
         valid = in_range & present[window_rows].all(-1)
-        future_ns = ns + torch.arange(1, g.future_frames + 1) * g.dt_vis_ms * 1_000_000
+        future_ns = ns + torch.arange(1, g.future_frames + 1) * g.dt_future_vis_ms * 1_000_000
         fi = _past(raw["image_ns"], future_ns)
         future = crop_rgb(raw["images"][:, fi], g, crop)[None]
         full = self.video.encode(torch.cat((obs.images, future), 2)).cpu()

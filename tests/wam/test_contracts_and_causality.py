@@ -1,12 +1,47 @@
-from dataclasses import fields, replace
+from dataclasses import asdict, fields, replace
 import os
 from pathlib import Path
 import pytest
 import torch
 
-from tiangong_rehearsal.wam.datasets.cache_latents import write_cache, publish, open_cache
-from tiangong_rehearsal.wam.datasets.episode_dataset import flatten_batch, WAMEpisodeDataset
+from tiangong_rehearsal.wam.configs.schema import load_wam_config
+from tiangong_rehearsal.wam.datasets.cache_latents import cache_identity, write_cache, publish, open_cache
+from tiangong_rehearsal.wam.datasets.episode_dataset import collate_windows, flatten_batch, WAMEpisodeDataset
 from tiangong_rehearsal.wam.tokenizers.video_wan import WanVideoVAE
+
+
+def test_history_and_future_capture_times(episode):
+    rec, _, raw = episode._episode(0)
+    # The camera captures every 40 ms, with the control anchor between exposures.
+    source_rows = torch.arange(len(raw["image_ns"]), dtype=torch.uint8)
+    raw["images"][:] = source_rows[None, :, None, None, None]
+    episode.index.append((rec, 820_000_000))
+    batch = episode[-1]
+    obs = batch.obs
+    assert obs.image_ns.tolist() == [[0, 200_000_000, 400_000_000, 600_000_000, 800_000_000]]
+    assert obs.images[0, 0, :, 0, 0, 0].tolist() == [0, 5, 10, 15, 20]
+    assert obs.proprio_ns[0, -1].item() == 820_000_000
+    decoded = episode.video.decode(torch.cat((obs.vis_latent, batch.fut_vis_latent), dim=2))
+    assert decoded[0, 0, 5:, 0, 0, 0].tolist() == [23, 26, 29, 33, 36, 39, 42, 45]
+    assert batch.action_trunk.shape[1] == 50
+
+
+def test_mixed_camera_slots(episode):
+    single = episode[0]
+    _, _, raw = episode._episode(1)
+    raw["images"] = torch.cat([raw["images"] + index for index in range(4)])
+    raw["view_mask"] = torch.tensor([True, False, True, True])
+    multi = episode[1]
+    batch = collate_windows([single, multi])
+    batch.validate(episode.cfg)
+    expected_mask = torch.tensor([[True, False, False, False], [True, False, True, True]])
+    assert torch.equal(batch.obs.view_mask, expected_mask)
+    assert torch.equal(batch.has_kf_vis, expected_mask) and torch.equal(batch.has_fut_vis, expected_mask)
+    for key in ("obs.images", "obs.vis_latent", "kf_vis_latent", "fut_vis_latent"):
+        data = flatten_batch(batch)[key]
+        assert data[0, 1:].count_nonzero() == 0 and torch.equal(data[1:], flatten_batch(multi)[key])
+    with pytest.raises(ValueError, match="camera slots"):
+        replace(batch.obs, view_mask=torch.ones(2, 5, dtype=torch.bool)).validate(episode.cfg)
 
 
 def test_causal_data_and_strict_supervision(episode):
@@ -53,6 +88,23 @@ def test_packed_cache_and_replay(episode, tmp_path):
         open_cache(tmp_path, identity | {"norm": "wrong"})
 
 
+def test_visual_grid_cache_compatibility(episode, tmp_path):
+    cfg = episode.cfg
+    cfg.codec.language_path = cfg.data.norm_stats  # local artifact for fingerprinting
+    old = tmp_path / "uniform.yaml"
+    mixed = cache_identity(cfg, episode.sonic.cfg)
+    for step in (125, 200):
+        old.write_text(f"grid: {{dt_vis_ms: {step}}}")
+        legacy = load_wam_config(old)
+        assert legacy.model.max_views == 3 and cfg.model.max_views == 4
+        uniform = legacy.grid
+        assert uniform.dt_vis_ms == uniform.dt_future_vis_ms == step
+        identity = cache_identity(replace(cfg, grid=uniform), episode.sonic.cfg)
+        legacy_grid = asdict(uniform)
+        del legacy_grid["dt_future_vis_ms"]
+        assert identity["grid"] == legacy_grid and identity != mixed
+
+
 def test_wan22_real_causal_posterior(device, record_property):
     path = os.environ.get(
         "WAM_WAN_VAE",
@@ -91,7 +143,7 @@ def test_manifest_builds_qc_index(episode, tmp_path):
     path = tmp_path / "qc.json"
     digest = build_manifest(catalog, path, episode.cfg.grid, stride_ticks=4)
     (record,) = Snapshot(path, digest).episodes
-    assert min(record["anchors_ns"]) >= 500_000_000
+    assert min(record["anchors_ns"]) == 820_000_000  # first indexed tick with a full 0.8 s history
     path.write_text(path.read_text() + " ")
     with pytest.raises(ValueError, match="SHA-256"):
         Snapshot(path, digest)
