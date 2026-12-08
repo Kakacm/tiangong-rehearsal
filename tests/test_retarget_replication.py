@@ -73,12 +73,17 @@ def test_parallel_routes_claim_once_and_resume_after_partial_failure(tmp_path, m
 
     monkeypatch.setattr(task, "copy_rows", copy_rows)
     with ThreadPoolExecutor(2) as pool:
-        routes = [("a", "local"), ("b", "local")]
-        assert task.transfer_group(pool, routes, 10, attempt) == 2
+        routes = [("a", "local", 10), ("b", "local", 10)]
+        assert task.transfer_ready(pool, routes, attempt) == 2
         assert task.counts()["local"] == 2
         assert failures == ["b to local"]
         assert sorted(jobs) == [("a", "local", ("both", "only-a")), ("b", "local", ("only-b",))]
-        assert task.transfer_group(pool, routes, 10, attempt) == 1
-        assert task.transfer_group(pool, [("local", "dest1"), ("local", "dest2")], 10, attempt) == 6
+        outgoing = [("local", "dest1", 10), ("local", "dest2", 10)]
+        # While only-b is arriving, both outgoing routes may already forward the
+        # two verified episodes. The newly received episode joins the next pass.
+        assert task.transfer_ready(pool, routes + outgoing, attempt) == 5
+        assert task.counts()["dest1"] == task.counts()["dest2"] == 2
+        assert [row["source"] for row in task.missing("local", "dest1", 10)] == ["only-b"]
+        assert task.transfer_ready(pool, routes + outgoing, attempt) == 2
     assert {node: task.counts()[node] for node in ("local", "dest1", "dest2")} == dict.fromkeys(("local", "dest1", "dest2"), 3)
     task.db.close()

@@ -114,10 +114,12 @@ class Replicas:
             helper(dst,"copy",PRIMARY,data,extra=[ROOTS[dst]])
         return len(rows)
 
-    def transfer_group(self,pool,routes,limit,attempt):
+    def transfer_ready(self,pool,routes,attempt):
         pending = {}
         reserved = set()
-        for src, dst in routes:
+        # Only previously verified sources are eligible. This lets outbound
+        # copies proceed while unrelated incoming bundles are still arriving.
+        for src, dst, limit in routes:
             rows = [r for r in self.missing(src,dst,limit) if (dst,r["source"]) not in reserved]
             if rows:
                 reserved.update((dst,r["source"]) for r in rows)
@@ -250,14 +252,13 @@ def run(args):
     lock=(work/".relay.lock").open("a")
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     task=Replicas(work,local,json.loads(args.assignment.read_bytes()))
-    stages = [
-        (args.batch, ((LAB2,"local"),(H20,"local"))),
-        (args.batch, (("local",LAB2),("local",H20))),
-        (2*args.batch, ((LAB2,LAB3),(LAB2,LAB4))),
+    routes = [
+        (LAB2,"local",args.batch), (H20,"local",args.batch),
+        ("local",LAB2,args.batch), ("local",H20,args.batch),
+        (LAB2,LAB3,2*args.batch), (LAB2,LAB4,2*args.batch),
     ]
     while not (work/"replicas-verified.json").exists():
         errors=[]
-        activity=0
         def attempt(label,fn):
             try:
                 return fn()
@@ -267,9 +268,8 @@ def run(args):
                 print(timestamp(),errors[-1],flush=True)
         for origin in (LAB2,H20):
             attempt(origin,lambda:task.discover(origin,args.batch))
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            for limit, routes in stages:
-                activity += task.transfer_group(pool,routes,limit,attempt)
+        with ThreadPoolExecutor(max_workers=len(routes)) as pool:
+            activity = task.transfer_ready(pool,routes,attempt)
         counts=task.counts()
         nodes={}
         for node in NODES:
