@@ -51,14 +51,23 @@ def record(root, name):
     return dict(source=name, files=files)
 
 
+def map_records(function, records):
+    records = list(records)
+    if len(records)<2:
+        return list(map(function,records))
+    with ThreadPoolExecutor(max_workers=min(4,len(records))) as pool:
+        return list(pool.map(function,records))
+
+
+def verify_record(root, row):
+    for name,digest in row["files"].items():
+        if sha(root/relative(name)) != digest:
+            raise ValueError(f"Replica checksum mismatch: {root/name}")
+    return len(row["files"])
+
+
 def verify(root, records):
-    count = 0
-    for row in records:
-        for name,digest in row["files"].items():
-            if sha(root/relative(name)) != digest:
-                raise ValueError(f"Replica checksum mismatch: {root/name}")
-            count += 1
-    return count
+    return sum(map_records(partial(verify_record,root),records))
 
 
 def copy_record(root, destination, row):
@@ -88,9 +97,8 @@ def copy(root, destination, records):
     paths = [relative(name) for row in records for name in row["files"]]
     write = partial(copy_record,root,destination)
     # Each episode keeps its publication order, including its receipt last.
-    if len(records)>1 and len(set(paths))==len(paths):
-        with ThreadPoolExecutor(max_workers=min(4,len(records))) as pool:
-            list(pool.map(write,records))
+    if len(set(paths))==len(paths):
+        map_records(write,records)
     else:
         for row in records:
             write(row)
@@ -180,7 +188,8 @@ if __name__ == "__main__":
         for path in (args.root/"receipts").glob("*/*.json"):
             print(path.stem)
     elif args.mode=="records":
-        print(json.dumps([record(args.root,line.strip()) for line in sys.stdin if line.strip()],separators=(",",":")))
+        names = (line.strip() for line in sys.stdin if line.strip())
+        print(json.dumps(map_records(partial(record,args.root),names),separators=(",",":")))
     elif args.mode=="verify":
         print(verify(args.root,json.load(sys.stdin)))
     elif args.mode=="copy":

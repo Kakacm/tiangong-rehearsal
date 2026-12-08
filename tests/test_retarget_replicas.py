@@ -2,7 +2,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
-from threading import Barrier, get_ident
+from threading import Barrier, Event, get_ident
 
 import pytest
 
@@ -76,3 +76,19 @@ def test_independent_bundles_copy_in_parallel_and_overlaps_keep_their_order(tmp_
     shared = {"files": {"./a-pose": rows[0]["files"]["a-pose"]}}
     replica.copy(src, dest, [rows[0], shared])
     assert order == [("a-pose", "a-receipt"), ("./a-pose",)]
+    (dest/"b-pose").write_text("damaged")
+    with pytest.raises(ValueError, match="b-pose"):
+        replica.verify(dest, rows)
+
+
+def test_parallel_read_returns_input_order_even_if_second_record_finishes_first():
+    second = Event()
+
+    def read(name):
+        if name == "first":
+            assert second.wait(5)
+        else:
+            second.set()
+        return name
+
+    assert replica.map_records(read, iter(["first", "second"])) == ["first", "second"]
