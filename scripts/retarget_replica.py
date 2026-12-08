@@ -1,9 +1,10 @@
 """Publish, verify and assemble completed episode bundles on a corpus filesystem."""
 import argparse
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from collections import Counter
 from datetime import datetime, timezone
 import fcntl
+from functools import partial
 import hashlib
 import json
 import os
@@ -60,27 +61,39 @@ def verify(root, records):
     return count
 
 
-def copy(root, destination, records):
+def copy_record(root, destination, row):
     # Allocate a fresh inode for each copied file, even when both directories share GPFS.
-    for row in records:
-        for name,digest in row["files"].items():
-            rel = relative(name)
-            target = destination/rel
-            source = root/rel
-            if target.is_file() and sha(target) == digest:
-                if os.path.samefile(source,target):
-                    raise ValueError(f"Replica is hard-linked to its source: {target}")
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=target.parent,delete=False) as stream:
-                temp = Path(stream.name)
-            try:
-                shutil.copy2(source,temp)
-                if sha(temp) != digest:
-                    raise ValueError(f"Checksum mismatch during replica transfer: {target}")
-                os.replace(temp,target)
-            finally:
-                temp.unlink(missing_ok=True)
+    for name,digest in row["files"].items():
+        rel = relative(name)
+        target = destination/rel
+        source = root/rel
+        if target.is_file() and sha(target) == digest:
+            if os.path.samefile(source,target):
+                raise ValueError(f"Replica is hard-linked to its source: {target}")
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target.parent,delete=False) as stream:
+            temp = Path(stream.name)
+        try:
+            shutil.copy2(source,temp)
+            if sha(temp) != digest:
+                raise ValueError(f"Checksum mismatch during replica transfer: {target}")
+            os.replace(temp,target)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def copy(root, destination, records):
+    records = list(records)
+    paths = [relative(name) for row in records for name in row["files"]]
+    write = partial(copy_record,root,destination)
+    # Each episode keeps its publication order, including its receipt last.
+    if len(records)>1 and len(set(paths))==len(paths):
+        with ThreadPoolExecutor(max_workers=min(4,len(records))) as pool:
+            list(pool.map(write,records))
+    else:
+        for row in records:
+            write(row)
 
 
 def check_catalog_part(task):

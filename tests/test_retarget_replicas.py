@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+from threading import Barrier, get_ident
 
 import pytest
 
@@ -37,3 +38,41 @@ def test_replica_is_independent_and_repairs_a_corrupt_destination(tmp_path):
         replica.verify(destination,rows)
     replica.copy(source,destination,rows)
     assert replica.verify(destination,rows)==4
+
+
+def test_independent_bundles_copy_in_parallel_and_overlaps_keep_their_order(tmp_path, monkeypatch):
+    src, dest = tmp_path/"src", tmp_path/"dest"
+    src.mkdir()
+    rows = []
+    for episode in ("a", "b"):
+        files = {}
+        for field in ("pose", "receipt"):
+            name = f"{episode}-{field}"
+            (src/name).write_text(name)
+            files[name] = replica.sha(src/name)
+        rows.append({"files": files})
+
+    writer = replica.copy_record
+    barrier = Barrier(2, timeout=10)
+
+    def together(root, destination, row):
+        barrier.wait()
+        writer(root, destination, row)
+
+    monkeypatch.setattr(replica, "copy_record", together)
+    replica.copy(src, dest, iter(rows))
+    assert replica.verify(dest, rows) == 4
+    assert all(not (src/name).samefile(dest/name) for row in rows for name in row["files"])
+
+    coordinator = get_ident()
+    order = []
+
+    def sequential(root, destination, row):
+        assert get_ident() == coordinator
+        order.append(tuple(row["files"]))
+        writer(root, destination, row)
+
+    monkeypatch.setattr(replica, "copy_record", sequential)
+    shared = {"files": {"./a-pose": rows[0]["files"]["a-pose"]}}
+    replica.copy(src, dest, [rows[0], shared])
+    assert order == [("a-pose", "a-receipt"), ("./a-pose",)]
