@@ -92,3 +92,25 @@ def test_parallel_read_returns_input_order_even_if_second_record_finishes_first(
         return name
 
     assert replica.map_records(read, iter(["first", "second"])) == ["first", "second"]
+
+
+def test_final_manifest_checks_every_partition_and_rejects_bad_lines(tmp_path):
+    manifest = tmp_path / "checksums.sha256"
+    files = [tmp_path / f"motion {i}.npz" for i in range(9)]
+    for path in files:
+        path.write_bytes(path.name.encode())
+    lines = [f"{replica.sha(path)}  {path.name}\n" for path in files]
+    manifest.write_text("".join(lines))
+    assert replica.verify_manifest(tmp_path) == len(files)
+    for index in (4, 5, 6, 7, 8):
+        path = files[index]
+        path.write_bytes(b"corrupt")
+        with pytest.raises(ValueError, match=path.name):
+            replica.verify_manifest(tmp_path)
+        path.write_bytes(path.name.encode())
+    manifest.write_text("".join(lines) + "invalid entry\n")
+    with pytest.raises(ValueError, match="checksum verification failed"):
+        replica.verify_manifest(tmp_path)
+    manifest.write_bytes(b"")
+    with pytest.raises(ValueError, match="Empty corpus"):
+        replica.verify_manifest(tmp_path)

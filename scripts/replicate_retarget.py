@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import time
 
-from retarget_replica import receipt_name, sha, verify
+from retarget_replica import receipt_name, sha, verify, verify_manifest
 
 
 LAB2, LAB3, LAB4, H20 = "Hi-CVPR-lab2", "Hi-CVPR-lab3", "Hi-CVPR-lab4", "Humanoid-post-train"
@@ -190,14 +190,17 @@ class Replicas:
 
         def check(node):
             if node=="local":
-                subprocess.run(["sha256sum","--check","--quiet","checksums.sha256"],cwd=self.local,check=True)
+                count=verify_manifest(self.local)
             else:
-                remote(node,["bash","-c",'cd "$1" && sha256sum --check --quiet checksums.sha256',
-                             "verify",ROOTS[node]],timeout=43200)
-            return node
+                count=int(remote(node,["python",REMOTE_HELPER,"verify-manifest",ROOTS[node]],timeout=43200))
+            return node,count
         with ThreadPoolExecutor(5) as pool:
-            checked=list(pool.map(check,[*NODES,"local"]))
-        seal=dict(completed_utc=timestamp(),verified_episodes=len(self.sources),sha256=sha(checksum),
+            checked=dict(pool.map(check,[*NODES,"local"]))
+        with checksum.open("rb") as stream:
+            file_count=sum(1 for _ in stream)
+        if any(count!=file_count for count in checked.values()):
+            raise ValueError("Replicas verified different numbers of manifest entries")
+        seal=dict(completed_utc=timestamp(),verified_episodes=len(self.sources),verified_files=file_count,sha256=sha(checksum),
                   replicas={n:str(self.local if n=="local" else ROOTS[n]) for n in checked})
         path=self.local/"replicas-verified.json"
         atomic_json(path,seal)

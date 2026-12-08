@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -68,6 +69,25 @@ def verify_record(root, row):
 
 def verify(root, records):
     return sum(map_records(partial(verify_record,root),records))
+
+
+def verify_manifest(root):
+    lines = (root/"checksums.sha256").read_bytes().splitlines(keepends=True)
+    if not lines:
+        raise ValueError("Empty corpus checksum manifest")
+    workers = min(4,len(lines))
+
+    def check(start):
+        block = b"".join(lines[start::workers])
+        result = subprocess.run(["sha256sum","--check","--strict","--quiet","-"],cwd=root,
+                                input=block,capture_output=True)
+        if result.returncode:
+            detail = (result.stdout+result.stderr).decode(errors="replace")[-1000:]
+            raise ValueError(f"Corpus checksum verification failed: {detail}")
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(check,range(workers)))
+    return len(lines)
 
 
 def copy_record(root, destination, row):
@@ -180,7 +200,7 @@ def finalize(root):
 
 if __name__ == "__main__":
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode",choices=["list","records","verify","copy","finalize"])
+    parser.add_argument("mode",choices=["list","records","verify","verify-manifest","copy","finalize"])
     parser.add_argument("root",type=Path)
     parser.add_argument("destination",nargs="?",type=Path)
     args=parser.parse_args()
@@ -192,6 +212,8 @@ if __name__ == "__main__":
         print(json.dumps(map_records(partial(record,args.root),names),separators=(",",":")))
     elif args.mode=="verify":
         print(verify(args.root,json.load(sys.stdin)))
+    elif args.mode=="verify-manifest":
+        print(verify_manifest(args.root))
     elif args.mode=="copy":
         if args.destination is None:
             parser.error("copy requires a destination")
