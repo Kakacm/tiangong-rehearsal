@@ -22,7 +22,7 @@ def s0(device):
 
 
 @pytest.fixture
-def episode(s0, tmp_path, device):
+def episode(s0, tmp_path, device, request):
     import hashlib
     import json
     from safetensors.torch import save_file
@@ -46,6 +46,9 @@ def episode(s0, tmp_path, device):
         neutral=torch.zeros(43),prev_action=torch.zeros(n,29),wrists_world=torch.zeros(n,2,3),
         motion_ok=torch.ones(n,dtype=torch.bool),view_mask=torch.ones(1,dtype=torch.bool),
         instruction_emb=torch.randn(5,cfg.codec.language_dim).bfloat16(),instruction_mask=torch.ones(5,dtype=torch.bool))
+    if getattr(request, "param", None) == "physical":
+        task, measured = physical_pilot(s0, cfg, device, tmp_path)
+        raw.update(measured)
     file=tmp_path/"episode.safetensors"
     save_file({k:v.contiguous() for k,v in raw.items()},str(file))
     rec=dict(episode_id="pilot",path=file.name,sha256=sha(file),task=task,modality="robot",split="train",
@@ -60,3 +63,61 @@ def episode(s0, tmp_path, device):
     cfg.data.mixture={"robot":1.}
     return WAMEpisodeDataset(cfg, Snapshot(manifest,sha(manifest)), Normalization.read(stats,sha(stats)),
                              "train", build_video(cfg.codec,device), None, s0)
+
+
+def physical_pilot(s0, cfg, device, tmp_path):
+    """Capture actual RGB, joint state and the previously issued servo command for two pilot windows."""
+    import json
+    import os
+    from types import SimpleNamespace
+    import mujoco as mj
+    import numpy as np
+    from tiangong_rehearsal.tracking.asset import ASSET, sha
+    from tiangong_rehearsal.tracking.mdp.actions import BodyAction
+    from tiangong_rehearsal.wam.tokenizers.language_vlm import CosmosLanguageEncoder
+    model = mj.MjModel.from_xml_path(str(ASSET/"robot.xml"))
+    md = mj.MjData(model)
+    meta = json.loads((ASSET/"asset.json").read_text())
+    drives = meta["drives"]
+    qi = [model.joint(n).qposadr[0] for n in drives]
+    vi = [model.joint(n).dofadr[0] for n in drives]
+    profile = BodyAction(SimpleNamespace(device="cpu",drives=drives,meta=meta,
+                         lo=torch.tensor(model.actuator_ctrlrange[:,0],dtype=torch.float),
+                         hi=torch.tensor(model.actuator_ctrlrange[:,1],dtype=torch.float)))
+    window = Path(s0.cfg.body_checkpoint).parent/"visual_020000/rollouts.npz"
+    with np.load(window) as z:
+        assert json.loads(z["metadata"].item())["checkpoint_sha256"]==sha(window.parents[1]/"checkpoint-020000.pt")
+        md.qpos[:] = z["qpos"][0,1,0]
+    mj.mj_forward(model,md)
+    pose = md.qpos[qi].copy()
+    cam = mj.MjvCamera()
+    cam.lookat[:] = [0,0,1.]
+    cam.distance,cam.azimuth,cam.elevation = 3.,145.,-10.
+    pelvis = model.body("pelvis").id
+    wrists = [model.body(f"wrist_roll_{side}_link").id for side in ("l","r")]
+    rows,images,prev,wr = [],[],[],[]
+    previous = torch.zeros(29)
+    with mj.Renderer(model,224,320) as renderer:
+        for i in range(200):
+            vel = np.empty(6)
+            mj.mj_objectVelocity(model,md,mj.mjtObj.mjOBJ_BODY,pelvis,vel,0)
+            rows.append(np.r_[md.qpos[:3],md.xmat[pelvis],vel[3:],vel[:3],md.qpos[qi],md.qvel[vi]])
+            wr.append(md.xpos[wrists].copy())
+            prev.append(previous)
+            if i%2==0:
+                renderer.update_scene(md,camera=cam)
+                images.append(renderer.render().copy())
+            target = pose.copy()
+            target[drives.index("wrist_roll_r_joint")] += .15*np.sin(i*.04)
+            md.ctrl[:] = np.clip(target,*model.actuator_ctrlrange.T)
+            previous = (torch.from_numpy(md.ctrl[:29].copy()).float()-profile.neutral[:29])/profile.scale[:29]
+            mj.mj_step(model,md,nstep=4)
+    task = "Hold the pose and move the right wrist."
+    path = os.environ.get("WAM_LANGUAGE_MODEL",str(Path.home()/"models/Cosmos-Reason2-2B"))
+    language = CosmosLanguageEncoder(path,tmp_path/"language",device)
+    emb,mask = language.encode(task)
+    cfg.codec.language_dim = emb.shape[-1]
+    return task, dict(state=torch.tensor(np.stack(rows),dtype=torch.float32),
+        images=torch.from_numpy(np.stack(images)).permute(0,3,1,2)[None].contiguous(),prev_action=torch.stack(prev),
+        neutral=profile.neutral,wrists_world=torch.tensor(np.stack(wr),dtype=torch.float32),
+        instruction_emb=emb[0].cpu(),instruction_mask=mask[0].cpu())
