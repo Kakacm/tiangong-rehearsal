@@ -47,6 +47,8 @@ def main():
     v01.add_argument("--episode", type=int, required=True)
     v01.add_argument("--out", type=Path, required=True)
     v01.add_argument("--dex-root", type=Path)
+    v01.add_argument("--arm-acceleration-rad-s2", type=float,
+                     help="Enable the bounded-motion profile with rated finger slew and this arm acceleration")
     v01.add_argument("--whole-episode", action="store_true", help="Keep the whole episode only when every frame passes S1")
     v01.add_argument("--diagnostic-only", action="store_true", help="Replay S1 candidates after a motion rejection; all robot training masks are zero")
     solve = commands.add_parser("run", help="Solve and compare wrist- and index-anchored IK")

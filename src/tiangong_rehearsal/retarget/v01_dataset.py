@@ -59,7 +59,8 @@ def load_segment(path, row, report):
                 not np.array_equal(z["frame_index"], np.arange(row["start_frame"], row["end_frame_exclusive"]))):
             raise ValueError(f"v01 action layout or clock mismatch: {path}")
         camera = np.isfinite(z["human_camera_world"]).all(axis=(1,2))
-        human, usable, reasons, gate = v01_gate(z["hands_valid"], z["hands_fit_valid"], camera, metrics)
+        human, usable, reasons, gate = v01_gate(z["hands_valid"], z["hands_fit_valid"], camera, metrics,
+                                                motion_profile=report.get("configuration",{}).get("motion_profile"))
         for key, value in (("human_action_ok", human), ("robot_action_ok", usable), ("reasons", reasons)):
             if not np.array_equal(z[key], value):
                 raise ValueError(f"v01 stored {key} differs from FK metric gate: {path}")
@@ -125,8 +126,11 @@ def build_v01_set(folders, output, holdout_fraction=.1):
                 entry.update(head_video=report["source"]["head_video"]["path"],**{k:video[k] for k in
                     ("video_clock","video_start_frame","video_end_frame_exclusive","video_start_s","video_end_s","video_time_base")})
             if splits[ident] == "unassigned" or not entry["usable_frames"]:
+                gate = row["training_gate"]
+                rejected_quality = not gate.get("segment_quality_ok", gate["segment_p95_ok"])
+                quality_reason = "segment_tip_coverage" if "segment_quality_ok" in gate else "segment_p95"
                 entry["reasons"] = (["missing_group_id"] if splits[ident] == "unassigned" else []) + (
-                    [] if entry["usable_frames"] else ["segment_p95" if not row["training_gate"]["segment_p95_ok"] else "all_frames_masked"])
+                    [] if entry["usable_frames"] else [quality_reason if rejected_quality else "all_frames_masked"])
                 result["rejected"].append(entry)
             else:
                 result["episodes"].append(entry)
