@@ -1,5 +1,6 @@
 """Publish, verify and assemble completed episode bundles on a corpus filesystem."""
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 from collections import Counter
 from datetime import datetime, timezone
 import fcntl
@@ -82,9 +83,45 @@ def copy(root, destination, records):
                 temp.unlink(missing_ok=True)
 
 
+def check_catalog_part(task):
+    from tiangong_rehearsal.retarget.v01_dataset import build_v01_set
+    root,part,names=task
+    build_v01_set([root/"motion"/name for name in names],part,holdout_fraction=0.)
+    return part
+
+
+def build_parallel_catalog(root, names, workers=32, chunk_size=128):
+    from tiangong_rehearsal.retarget.pipeline import save
+    from tiangong_rehearsal.retarget.v01 import FORMAT
+    from tiangong_rehearsal.retarget.v01_dataset import group_splits
+
+    names=sorted(names)
+    sources=[json.loads((root/"motion"/name/"segments.json").read_bytes())["source"] for name in names]
+    splits=group_splits(sources,.1)
+    result=dict(format=FORMAT,version=1,holdout_fraction=.1,split_by=["collector_id","scene_id"],
+                source_splits=splits,episodes=[],rejected=[])
+    with tempfile.TemporaryDirectory(dir=root,prefix=".catalog-parts-") as tmp:
+        folder=Path(tmp)
+        jobs=[(root,folder/f"{i}.json",names[i:i+chunk_size]) for i in range(0,len(names),chunk_size)]
+        with ProcessPoolExecutor(max_workers=min(workers,len(jobs))) as pool:
+            for part in pool.map(check_catalog_part,jobs):
+                batch=json.loads(part.read_bytes())
+                for field in ("episodes","rejected"):
+                    for row in batch[field]:
+                        if "split" in row:
+                            # Missing source IDs/scene IDs are unassigned in both the local and global split.
+                            assigned=splits[row["source_id"]]
+                            if (row["split"]=="unassigned")!=(assigned=="unassigned"):
+                                raise ValueError("Source group eligibility changed during assembly")
+                            row["split"]=assigned
+                            row["report"]=os.path.relpath(folder/row["report"],root)
+                        result[field].append(row)
+    save(root/"training.json",**result)
+    return result
+
+
 def finalize(root):
     from tiangong_rehearsal.retarget.pipeline import save
-    from tiangong_rehearsal.retarget.v01_dataset import build_v01_set
 
     lock = (root/".full-catalog.lock").open("a")
     fcntl.flock(lock,fcntl.LOCK_EX)
@@ -111,7 +148,7 @@ def finalize(root):
         stats.update(receipt["stats"])
     if len(versions)!=1 or len(configs)!=1 or stats["raw"]!=batch["source_frames"]:
         raise ValueError("Different solver revisions or incomplete raw frames")
-    dataset = build_v01_set((root/"motion"/s for s in sorted(expected)),root/"training.json")
+    dataset = build_parallel_catalog(root,expected)
     splits = Counter()
     for entry in dataset["episodes"]:
         splits[entry["split"]]+=entry["usable_frames"]

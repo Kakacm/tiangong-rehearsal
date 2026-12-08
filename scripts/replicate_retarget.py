@@ -12,7 +12,7 @@ import sqlite3
 import subprocess
 import time
 
-from retarget_replica import sha, verify
+from retarget_replica import receipt_name, sha, verify
 
 
 LAB2, LAB3, LAB4, H20 = "Hi-CVPR-lab2", "Hi-CVPR-lab3", "Hi-CVPR-lab4", "Humanoid-post-train"
@@ -22,6 +22,8 @@ ROOTS = {LAB2: PRIMARY, LAB3: PRIMARY.with_name(PRIMARY.name+"_lab3"),
          LAB4: PRIMARY.with_name(PRIMARY.name+"_lab4"), H20: PRIMARY}
 REPO = Path("/home/eai/Documents/code/tiangong-retarget-1000h")
 REMOTE_HELPER = REPO/"scripts/retarget_replica.py"
+METRICS = ("raw","retained","usable","segments","observations","frames_over_20mm",
+           "tips_le_1mm","tips_le_5mm","tips_le_10mm","tips_le_20mm")
 
 
 def timestamp():
@@ -114,6 +116,23 @@ class Replicas:
         self.mark(rows,dst)
         return len(rows)
 
+    def durable_metrics(self):
+        fields=",".join(METRICS)
+        self.db.execute("CREATE TABLE IF NOT EXISTS measurements (source TEXT PRIMARY KEY,node TEXT,"+
+                        ",".join(k+" INTEGER" for k in METRICS)+")")
+        outstanding=self.db.execute("""SELECT c.source FROM copies c LEFT JOIN measurements m ON m.source=c.source
+                              WHERE c.endpoint='local' AND m.source IS NULL""").fetchall()
+        inserts=[]
+        for (name,) in outstanding:
+            proof=json.loads((self.local/receipt_name(name)).read_bytes())
+            inserts.append((name,self.sources[name],*(proof["stats"].get(k,0) for k in METRICS)))
+        with self.db:
+            self.db.executemany("INSERT INTO measurements(source,node,"+fields+") VALUES ("+
+                                ",".join("?" for _ in range(len(METRICS)+2))+")",inserts)
+        sums=",".join("sum("+k+")" for k in METRICS)
+        return {node:dict(processed_episodes=count,**dict(zip(METRICS,values)))
+                for node,count,*values in self.db.execute("SELECT node,count(*),"+sums+" FROM measurements GROUP BY node")}
+
     def counts(self):
         return dict(self.db.execute("SELECT endpoint,count(*) FROM copies GROUP BY endpoint"))
 
@@ -163,6 +182,12 @@ class Replicas:
         atomic_json(path,seal)
         call(["rsync","-a",path,f"{LAB2}:{PRIMARY}/"])
         self.metadata(["replicas-verified.json"])
+        progress_path=self.work.parent/"distributed-progress.json"
+        progress=json.loads(progress_path.read_bytes())
+        progress.update(status="complete",updated_utc=timestamp(),in_flight=0,
+                        verified_replica_episodes={n:len(self.sources) for n in checked})
+        atomic_json(progress_path,progress)
+        call(["rsync","-a",progress_path,f"{LAB2}:{PRIMARY}/progress.json"])
         atomic_json(self.work/"replicas-verified.json",seal)
 
 
@@ -173,6 +198,15 @@ def report_progress(task, nodes, stats, errors):
     atomic_json(out/"replication.json",replicas)
     if set(nodes)!=set(NODES):
         return
+    # During a pool handover the retiring workers persist verified results independently.
+    durable=task.durable_metrics()
+    for node,row in nodes.items():
+        saved=durable.get(node,{})
+        if saved.get("processed_episodes",0)>row["processed_episodes"]:
+            row.update(saved)
+            row["retained_hours"]=row["retained"]/108000
+            row["usable_hours"]=row["usable"]/108000
+        row["in_flight"]+=row.get("previous_workers",0)
     sums=Counter()
     for row in nodes.values():
         for k in ("processed_episodes","failed_episodes","ready_inputs","in_flight","source_frames","raw","retained","usable",
