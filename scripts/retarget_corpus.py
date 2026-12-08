@@ -13,6 +13,7 @@ import time
 import traceback
 from types import SimpleNamespace
 
+from retarget_handover import Handover
 from tiangong_rehearsal import paths
 from tiangong_rehearsal.retarget.corpus_inputs import input_file, load_input
 from tiangong_rehearsal.retarget.head import DEFAULT_ROBOT_HEAD
@@ -80,17 +81,31 @@ def run(args):
             or index["fps"] != 30 or not items):
         raise ValueError("Incomplete or inconsistent source inventory")
     out.mkdir(parents=True, exist_ok=True)
-    lock = (out/".batch.lock").open("a")
+    state = out
+    if args.node is not None:
+        if Path(args.node).name != args.node:
+            raise ValueError("Invalid node name")
+        partition = json.loads(args.assignment.read_bytes())
+        if partition["inventory_sha256"] != file_hash(index_file):
+            raise ValueError("Worker assignment refers to a different inventory")
+        names = partition["nodes"][args.node]["sources"]
+        if len(names) != len(set(names)) or not set(names) <= items.keys():
+            raise ValueError("Invalid source assignment")
+        items = {name: items[name] for name in names}
+        state = out/"control"/args.node
+        state.mkdir(parents=True, exist_ok=True)
+    target_frames = sum(item["frames"] for item in items.values())
+    lock = (state/(".expanded-pool.lock" if args.replace_driver else ".batch.lock")).open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     config = dict(inventory_sha256=file_hash(index_file), source_manifest_sha256=index["source_manifest_sha256"],
                   motion_profile=PROFILE, arm_acceleration_rad_s2=args.arm_acceleration_rad_s2,
-                  episodes=len(items), source_frames=index["frames"], source_hours=index["hours"])
-    plan = out/"batch.json"
+                  episodes=len(items), source_frames=target_frames, source_hours=target_frames/108000)
+    plan = state/"batch.json"
     if plan.exists() and json.loads(plan.read_bytes()) != config:
         raise ValueError("Output directory already contains a different inventory or configuration")
     save(plan, **config)
     os.environ["RETARGET_WORKERS"] = str(args.workers)
-    (out/"failures").mkdir(exist_ok=True)
+    (state/"failures").mkdir(exist_ok=True)
     finished, failed, queued = set(), set(), set()
     pending = deque()
     stats = Counter()
@@ -107,23 +122,36 @@ def run(args):
         stats.update(receipt["stats"])
         finished.add(name)
 
-    for path in (out/"receipts").glob("*/*.json"):
+    def existing(name):
+        if name in finished:
+            return True
+        path = receipt_path(out, name)
+        if not path.is_file():
+            return False
         row = json.loads(path.read_bytes())
         if file_hash(out/"motion"/row["source"]/"segments.json") != row["report_sha256"]:
             raise ValueError(f"Episode report changed after verification: {row['source']}")
         absorb(row)
+        return True
+
+    for name in items:
+        existing(name)
     for name in finished:
-        (out/"failures"/(name+".json")).unlink(missing_ok=True)
+        (state/"failures"/(name+".json")).unlink(missing_ok=True)
     initial = len(finished)
     start = time.monotonic()
     active = {}
     attempts = Counter()
     ready = set()
+    handover = Handover(args.replace_driver, state, out) if args.replace_driver else None
+    # The old dispatcher consumes IDs in ascending order. During the handover start
+    # at the opposite end, outside its already submitted prefix, and leave open sources alone.
+    cutoff = sorted(items)[len(items)//2] if handover else None
 
     def progress(status):
-        save(out/"progress.json", status=status, updated_utc=utc(), driver_pid=os.getpid(), workers=args.workers,
+        save(state/"progress.json", status=status, updated_utc=utc(), driver_pid=os.getpid(), workers=args.workers,
              total_episodes=len(items), processed_episodes=len(finished), failed_episodes=len(failed),
-             ready_inputs=len(ready), in_flight=len(active), source_frames=index["frames"],
+             ready_inputs=len(ready), in_flight=len(active), previous_workers=handover.resident if handover else 0, source_frames=target_frames,
              raw_hours_processed=stats["raw"]/108000, retained_hours=stats["retained"]/108000,
              usable_hours=stats["usable"]/108000, elapsed_seconds=round(time.monotonic()-start),
              resumed_episodes=initial, **dict(stats))
@@ -136,7 +164,15 @@ def run(args):
     with ProcessPoolExecutor(max_workers=args.workers, mp_context=context) as pool:
         while len(finished) + len(failed) < len(items):
             now = time.monotonic()
-            if len(ready) < len(items) and now-last_scan >= 20:
+            old_slots = handover.slots_in_use() if handover else 0
+            draining = handover is not None and not handover.done
+            if handover and handover.done:
+                for name in items:
+                    if name not in active.values():
+                        existing(name)
+                handover = None
+                last_scan = 0.
+            if (len(ready) < len(items) or len(queued|finished) < len(items)) and now-last_scan >= 20:
                 ready = {p.stem for p in (inputs/"inputs").glob("*/*.npz")} & items.keys()
                 if (inputs/"inputs-complete.json").is_file() and len(ready) != len(items):
                     # The publisher can commit the marker while this directory scan is in progress.
@@ -144,14 +180,19 @@ def run(args):
                     if len(ready) != len(items):
                         raise ValueError("Input staging marked complete with missing episodes")
                 new = sorted(ready - finished - failed - queued)
-                if not queued and not finished:
+                if draining:
+                    new = [s for s in reversed(new) if s > cutoff and not (out/"motion"/s).exists()]
+                if not queued and not finished and not draining:
                     short = sorted(new, key=lambda s: items[s]["frames"])[:args.workers//4]
                     new = list(dict.fromkeys(short + new))
                 queued.update(new)
                 pending.extend(new)
                 last_scan = now
-            while pending and len(active) < 2*args.workers:
+            inflight_limit = max(0,args.workers-old_slots) if draining else 2*args.workers
+            while pending and len(active) < inflight_limit:
                 name = pending.popleft()
+                if existing(name):
+                    continue
                 attempts[name] += 1
                 future = pool.submit(process_episode, items[name], Path(index["release"]), inputs, out,
                                      args.arm_acceleration_rad_s2)
@@ -160,7 +201,7 @@ def run(args):
                 done, _ = wait(active, timeout=5, return_when=FIRST_COMPLETED)
                 for future in done:
                     name = active.pop(future)
-                    error_file = out/"failures"/(name+".json")
+                    error_file = state/"failures"/(name+".json")
                     try:
                         result = future.result()
                     except Exception:
@@ -179,9 +220,15 @@ def run(args):
             if time.monotonic()-last_write >= 15:
                 progress("retargeting")
                 last_write = time.monotonic()
-    if failed or len(finished) != len(items) or stats["raw"] != index["frames"]:
+    if failed or len(finished) != len(items) or stats["raw"] != target_frames:
         progress("incomplete")
-        raise RuntimeError(f"{len(failed)} failed source episodes, see {out/'failures'}")
+        raise RuntimeError(f"{len(failed)} failed source episodes, see {state/'failures'}")
+    if args.node is not None:
+        save(state/"worker-complete.json", completed_utc=utc(), **config, node=args.node,
+             checked_episodes=len(finished), stats=dict(stats), config_sha256=next(iter(configs)),
+             code_version=next(iter(versions)))
+        progress("complete")
+        return
     progress("validating_training_manifest")
     dataset = build_v01_set((out/"motion"/name for name in sorted(items)), out/"training.json")
     splits = Counter()
@@ -201,8 +248,15 @@ if __name__ == "__main__":
     parser.add_argument("--inputs", type=Path, required=True, help="Directory with sources.json and prepared inputs/")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--workers", type=int, required=True)
+    parser.add_argument("--replace-driver", type=int, help="Drain this node's running pool and expand it without interrupting active solves")
+    parser.add_argument("--node", help="Process only this node's disjoint assignment")
+    parser.add_argument("--assignment", type=Path, help="Complete source-to-node partition")
     parser.add_argument("--arm-acceleration-rad-s2", type=float, required=True)
     arguments = parser.parse_args()
+    if (arguments.node is None) != (arguments.assignment is None):
+        parser.error("--node and --assignment must be supplied together")
+    if arguments.replace_driver and not arguments.node:
+        parser.error("--replace-driver requires a node assignment")
     if arguments.workers < 1 or not 0 < arguments.arm_acceleration_rad_s2 < float("inf"):
         parser.error("workers and the acceleration limit must be positive")
     run(arguments)
