@@ -6,6 +6,8 @@ from ..wam.configs.schema import load_config
 
 @dataclass
 class UnifiedSonicConfig:
+    unified_checkpoint: str = ""
+    unified_sha256: str = ""
     body_checkpoint: str = "runs/tracking/body_v5_scratch_20261207_183333_e11776/final.pt"
     head_hand_checkpoint: str = str(paths.DATA / "tracking/head_hand/tokenizer_v1/head_hand.pt")
     body_sha256: str = "948ed1823c69ef21e119c524d7a1377b2374736c7201795721529be91ccc8416"

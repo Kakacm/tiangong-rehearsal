@@ -46,6 +46,10 @@ tracking = [
     "rich==14.3.4",
     "psutil",
     "pyyaml",
+    "diffusers==0.38.0",
+    "safetensors",
+    "pyzmq",
+    "msgpack",
     "lazy-loader",
     "requests",
 ]

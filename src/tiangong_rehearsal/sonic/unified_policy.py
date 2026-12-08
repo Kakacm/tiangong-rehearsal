@@ -50,5 +50,13 @@ class UnifiedSonicPolicy(nn.Module):
 
 
 def build_policy(cfg):
-    return UnifiedSonicPolicy(cfg)
+    policy = UnifiedSonicPolicy(cfg)
+    if cfg.unified_checkpoint:
+        if sha(cfg.unified_checkpoint) != cfg.unified_sha256:
+            raise ContractMismatchError("Unified SONIC checkpoint fingerprint mismatch")
+        payload = torch.load(cfg.unified_checkpoint, map_location="cpu", weights_only=True)
+        if payload["body_sha256"] != cfg.body_sha256 or payload["head_hand_sha256"] != cfg.head_hand_sha256:
+            raise ContractMismatchError("Unified SONIC anchor provenance mismatch")
+        policy.load_state_dict(payload["unified"], strict=True)
+    return policy
 
