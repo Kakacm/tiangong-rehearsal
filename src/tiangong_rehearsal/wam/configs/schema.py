@@ -172,6 +172,9 @@ class RTCConfig:
     min_ticks: int = 4
     max_ticks: int = 20
     noise_std: float = .1
+    latency_ticks: int = 4
+    hold_ticks: int = 10
+    rpc_timeout_ms: int = 10000
     replan_ticks: int = 20
     done_threshold: float = .85
     progress_threshold: float = .90
