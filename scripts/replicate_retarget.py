@@ -1,7 +1,7 @@
 """Continuously verify four server copies and one local copy of a partitioned run."""
 import argparse
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -10,6 +10,7 @@ from pathlib import Path
 import shlex
 import sqlite3
 import subprocess
+import tempfile
 import time
 
 from retarget_replica import receipt_name, sha, verify
@@ -52,15 +53,16 @@ def helper(host,mode,root,data=None,extra=()):
 
 def copy_rsync(rows,src,dest,work,validator):
     paths = list(dict.fromkeys(name for row in rows for name in row["files"]))
-    file_list = work/"transfer-paths.txt"
-    file_list.write_text("".join(s+"\n" for s in paths))
-    command = ["rsync","-a","--timeout=120","--files-from="+str(file_list),str(src)+"/",str(dest)+"/"]
-    call(command)
-    try:
-        validator()
-    except (ValueError,subprocess.SubprocessError):
-        call(command[:2]+["--checksum"]+command[2:])
-        validator()
+    with tempfile.NamedTemporaryFile(mode="w", dir=work, prefix="transfer-paths-") as file_list:
+        file_list.writelines(name+"\n" for name in paths)
+        file_list.flush()
+        command = ["rsync","-a","--timeout=120","--files-from="+file_list.name,str(src)+"/",str(dest)+"/"]
+        call(command)
+        try:
+            validator()
+        except (ValueError,subprocess.SubprocessError):
+            call(command[:2]+["--checksum"]+command[2:])
+            validator()
 
 
 class Replicas:
@@ -102,10 +104,7 @@ class Replicas:
              WHERE dst.source IS NULL ORDER BY b.rowid LIMIT ?"""
         return [json.loads(r) for r, in self.db.execute(q,(from_host,to_host,limit))]
 
-    def transfer(self,src,dst,limit):
-        rows=self.missing(src,dst,limit)
-        if not rows:
-            return 0
+    def copy_rows(self,src,dst,rows):
         data=json.dumps(rows,separators=(",",":"))
         if dst=="local":
             copy_rsync(rows,f"{src}:{PRIMARY}",self.local,self.work,lambda:verify(self.local,rows))
@@ -113,8 +112,26 @@ class Replicas:
             copy_rsync(rows,self.local,f"{dst}:{PRIMARY}",self.work,lambda:helper(dst,"verify",PRIMARY,data))
         else:
             helper(dst,"copy",PRIMARY,data,extra=[ROOTS[dst]])
-        self.mark(rows,dst)
         return len(rows)
+
+    def transfer_group(self,pool,routes,limit,attempt):
+        pending = {}
+        reserved = set()
+        for src, dst in routes:
+            rows = [r for r in self.missing(src,dst,limit) if (dst,r["source"]) not in reserved]
+            if rows:
+                reserved.update((dst,r["source"]) for r in rows)
+                pending[pool.submit(self.copy_rows,src,dst,rows)] = (src,dst,rows)
+
+        # The coordinator alone commits checksums to SQLite. A failed route can
+        # be retried independently after the other destination has been verified.
+        total = 0
+        for future in as_completed(pending):
+            src, dst, rows = pending[future]
+            if attempt(f"{src} to {dst}",future.result):
+                self.mark(rows,dst)
+                total += len(rows)
+        return total
 
     def durable_metrics(self):
         fields=",".join(METRICS)
@@ -233,7 +250,11 @@ def run(args):
     lock=(work/".relay.lock").open("a")
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     task=Replicas(work,local,json.loads(args.assignment.read_bytes()))
-    routes=[(LAB2,"local"),(H20,"local"),("local",LAB2),("local",H20),(LAB2,LAB3),(LAB2,LAB4)]
+    stages = [
+        (args.batch, ((LAB2,"local"),(H20,"local"))),
+        (args.batch, (("local",LAB2),("local",H20))),
+        (2*args.batch, ((LAB2,LAB3),(LAB2,LAB4))),
+    ]
     while not (work/"replicas-verified.json").exists():
         errors=[]
         activity=0
@@ -246,8 +267,9 @@ def run(args):
                 print(timestamp(),errors[-1],flush=True)
         for origin in (LAB2,H20):
             attempt(origin,lambda:task.discover(origin,args.batch))
-        for src,dst in routes:
-            activity+=attempt(src+" to "+dst,lambda:task.transfer(src,dst,args.batch)) or 0
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for limit, routes in stages:
+                activity += task.transfer_group(pool,routes,limit,attempt)
         counts=task.counts()
         nodes={}
         for node in NODES:
