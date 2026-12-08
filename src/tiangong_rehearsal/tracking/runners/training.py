@@ -26,7 +26,7 @@ from ..learners.replay_buffer import ReplayBuffer
 from ..learners.world_model import WorldModelLearner
 from ..mdp.curriculum import Curriculum
 from ..models.dynamics import Dynamics
-from ..models.sonic import policy_from_config
+from ...sonic.supermimic import tracking_policy
 from ..reference import OUT as REFERENCE_DIR
 from ..reference import atomic_json
 from ..sources import PACKAGE, package_sources
@@ -63,13 +63,15 @@ class TrackingRunner:
         }
         training = reference_partition(training, rank, workers)
         print("rank", rank, "device", env.device, "loading training spans", len(training), flush=True)
+        self.policy = tracking_policy(config).to(env.device)
+        if config.algo.unified_config:
+            self.task.paired_window_dir = self.policy.net.cfg.paired_window_dir
         self.bank = self.task.reference_bank(training)
         self.held = self.task.reference_bank(held)
-        self.nominal = 2 * len(held)
+        self.nominal = max(2, len(self.policy.encoders)) * len(held)
         if self.nominal >= env.count:
             raise ValueError("Need at least one randomized training lane")
         self.domain = DomainRandomization(env, self.nominal, stream_seed + 13)
-        self.policy = policy_from_config(config).to(env.device)
         codec_digest = self._initialize_policy(weights, parent)
         broadcast_parameters(self.policy)
         self.initial_hash = weight_hash(self.policy)
@@ -83,7 +85,7 @@ class TrackingRunner:
         self.summary["before"], self.tape = self._evaluate(record=True)
         self.summary["repeat_before"] = self._repeats(self.summary["before"])
         self._print_evaluation("baseline", self.summary["before"])
-        self.collector = PhysicalCollector(self.task, self.bank, self.domain, stream_seed + 19)
+        self.collector = PhysicalCollector(self.task, self.bank, self.domain, stream_seed + 19, getattr(self.policy, "mixture", None))
         self._initialize_learners(weights, source)
         atomic_json(output / "setup.json", self.summary)
         self.wandb = WandbLog(config, self.summary, rank)

@@ -225,13 +225,16 @@ class BodySonic(TokenPolicy):
             return _BodyFSQ.apply(h.float(), self.fsq).to(h.dtype)
         return super().code(h)
 
+    def execute(self, body_token, head_hand_token, history):
+        inputs = [body_token, history[..., :BODY_PROPRIO].flatten(-2)]
+        if self.head_hand_conditioning:
+            inputs.extend((head_hand_token.detach(), history[..., BODY_PROPRIO:].flatten(-2)))
+        return self.control(torch.cat(inputs, -1))
+
     def commands(self, ref, root_R, history, branch=None, auxiliary=False, per_sample=False):
         target = body_features(ref, root_R)
         token = self.code(self.robot(target.contiguous()))
-        inputs = [token.flatten(-2), history[..., :BODY_PROPRIO].flatten(-2)]
-        if self.head_hand_conditioning:
-            inputs.extend((ref["head_hand_tokens"].detach(), history[..., BODY_PROPRIO:].flatten(-2)))
-        action = self.control(torch.cat(inputs, -1))
+        action = self.execute(token.flatten(-2), ref.get("head_hand_tokens"), history)
         losses = {}
         if auxiliary:
             reconstruction = (self.kin(token.contiguous()) - target).square().mean((-1, -2))

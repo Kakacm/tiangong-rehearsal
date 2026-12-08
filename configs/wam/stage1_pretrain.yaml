@@ -1,0 +1,3 @@
+base_config: base_turbo.yaml
+train: {steps: 40000}
+data: {mixture: {robot: 0.4, human_ego: 0.4, smpl: 0.2}}

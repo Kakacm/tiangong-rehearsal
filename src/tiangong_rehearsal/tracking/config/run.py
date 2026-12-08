@@ -22,6 +22,7 @@ class AlgoCfg:
     codec: Path | None = None
     warm_start: Path | None = None
     warm_start_sha256: str | None = None
+    unified_config: Path | None = None
     wm_width: int = 384
     buffer_steps: int = 384
     wm_updates: int = 5

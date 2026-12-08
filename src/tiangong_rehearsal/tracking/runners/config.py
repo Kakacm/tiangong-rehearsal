@@ -76,6 +76,7 @@ def parse_args(argv=None) -> RunConfig:
     policy.add_argument("--fsq", action=argparse.BooleanOptionalAction, help="32-level FSQ token, as in SONIC")
     policy.add_argument("--full-width", action=argparse.BooleanOptionalAction)
     policy.add_argument("--codec", type=Path)
+    policy.add_argument("--unified-config", type=Path, help="S0-B alignment YAML with paired_window_dir")
     policy.add_argument(
         "--body-position-weight", type=float, help="Weight shared by stance and arm links in the reset frame"
     )

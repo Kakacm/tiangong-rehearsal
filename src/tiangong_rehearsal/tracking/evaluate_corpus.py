@@ -238,7 +238,7 @@ def worker(plan_path, shard, part):
     from isaaclab.app import launch_simulation
 
     from .env import TrackingEnv, draw_delays, physics_config
-    from .models.sonic import policy_from_config
+    from ..sonic.supermimic import tracking_policy
     from .tasks.domain_randomization import DomainRandomization
 
     from .tasks.tiangong import TrackingTask
@@ -262,8 +262,10 @@ def worker(plan_path, shard, part):
         if env.meta["xml_sha256"] != setup["asset"]:
             raise ValueError("Physical asset fingerprint mismatch")
         task = TrackingTask(env, cfg.task)
+        policy = tracking_policy(cfg).to(device)
+        if cfg.algo.unified_config:
+            task.paired_window_dir = policy.net.cfg.paired_window_dir
         DomainRandomization(env, env.count, cfg.algo.seed + 13)
-        policy = policy_from_config(cfg).to(device)
         checkpoint = Path(plan["checkpoint"])
         if sha(checkpoint) != plan["checkpoint_sha256"]:
             raise ValueError("Checkpoint changed after selection")

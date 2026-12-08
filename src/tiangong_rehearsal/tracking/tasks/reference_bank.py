@@ -2,6 +2,8 @@
 
 from collections import defaultdict
 
+from pathlib import Path
+
 import numpy as np
 import torch
 
@@ -44,9 +46,10 @@ def pick_records(index, split_name, per_vendor, seed, min_steps):
 class ReferenceMotionBank:
     """A flat device tensor per field, with explicit valid start/end frames for every span."""
 
-    def __init__(self, selection, fk, device, action_mode=DEFAULT_ACTION, reward_max=None, tokenizer=None):
+    def __init__(self, selection, fk, device, action_mode=DEFAULT_ACTION, reward_max=None, tokenizer=None, paired_window_dir=None):
         self.device = device
         self.tokenizer = tokenizer
+        self.paired_fields = set()
         self.passthrough = ActionCfg(action_mode).mode == "passthrough"
         if reward_max is None:
             reward_max = RewardManager(legacy_task_cfg({"action_mode": action_mode})).reward_max
@@ -70,6 +73,23 @@ class ReferenceMotionBank:
                 source = read_source(DATA / record["archive"])
                 last_archive = record["archive"]
             arr = read_span(record, span, fk.drives, source=source, full_hands=self.passthrough)
+            if paired_window_dir is not None:
+                # Paired sensor features live on the same verified 50 Hz span as the reference.
+                file = Path(paired_window_dir) / f"{record['sha256']}-{span['first_ns']}.npz"
+                with np.load(file, allow_pickle=False) as pair:
+                    expected = span["first_ns"] + np.arange(span["samples"], dtype=np.int64)*20_000_000
+                    clock = pair["timestamp_ns"]
+                    if clock.dtype != np.int64 or not np.array_equal(clock, expected):
+                        raise ValueError(f"Paired sensor clock differs in {file}")
+                    names = set(pair.files) - {"timestamp_ns"}
+                    if not names or names & arr.keys() or (self.paired_fields and names != self.paired_fields):
+                        raise ValueError(f"Incompatible paired sensor channels in {file}")
+                    self.paired_fields = names
+                    for key in names:
+                        values = pair[key]
+                        if len(values) != len(clock) or values.dtype != np.float32 or not np.isfinite(values).all():
+                            raise ValueError(f"Invalid {key} in {file}")
+                        arr[key] = values
             for k, x in arr.items():
                 groups[k].append(x)
             start.append(pos)
@@ -124,6 +144,8 @@ class ReferenceMotionBank:
             "root_R": self.arr["root_R"][at],
             "human": self.arr["human"][f],
         }
+        for key in self.paired_fields:
+            ref[key] = self.arr[key][at]
         if self.tokenizer is not None:
             with torch.no_grad():
                 ref["head_hand_tokens"], ref["head_hand_commands"] = self.tokenizer(ref["q"][..., 29:], ref["qd"][..., 29:])

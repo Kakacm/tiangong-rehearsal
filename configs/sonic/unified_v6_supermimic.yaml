@@ -1,0 +1,4 @@
+base_config: unified_v6_align.yaml
+control_lr: 0.00003
+encoder_lr: 0.0001
+rollout_mixture: {robot: 0.4, human_ego: 0.4, smpl: 0.2}

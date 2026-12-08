@@ -76,12 +76,15 @@ class ActorCriticPolicyLearner:
         self.actor_optimizers = learner_utils.build_optimizers(
             [policy], lr, betas=(0.9, 0.95), device=task.device
         )
+        if hasattr(policy, "actor_optimizer"):
+            self.actor_optimizers = [policy.actor_optimizer()]
         self.critic_optimizers = learner_utils.build_optimizers([self.critic], lr, device=task.device)
 
     def scale_actor_lr(self, factor):
         lr = self.lr * factor
         for optimizer in self.actor_optimizers:
             for group in optimizer.param_groups:
+                lr = group.get("initial_lr", self.lr) * factor
                 if torch.is_tensor(group["lr"]):
                     group["lr"].fill_(lr)
                 else:
@@ -165,11 +168,10 @@ class ActorCriticPolicyLearner:
 
     def _gradient_check(self, last_reward, rollout):
         objective = (last_reward * rollout.valid[-1]).mean()
-        encoders = self.policy.encoders
-        inputs = (
-            rollout.first_action,
-            *(getattr(self.policy, name).module[0].weight for name in encoders),
-        )
+        weights = (self.policy.gradient_inputs() if hasattr(self.policy, "gradient_inputs") else
+                   {name: getattr(self.policy, name).module[0].weight for name in self.policy.encoders})
+        encoders = tuple(weights)
+        inputs = (rollout.first_action, *weights.values())
         grads = torch.autograd.grad(objective, inputs, retain_graph=True, allow_unused=False)
         names = ("action_0", *(f"{name}_encoder" for name in encoders))
         norms = {name: float(grad.norm()) for name, grad in zip(names, grads)}

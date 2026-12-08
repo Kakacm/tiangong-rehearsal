@@ -1,0 +1,4 @@
+base_config: base_turbo.yaml
+model: {init: tiny_150m, hidden_size: 512, layers: 8, heads: 8, ffn_dim: 2048, activation_checkpointing: false}
+codec: {video: patch_debug, language_dim: 64}
+train: {steps: 150, lr: 0.0003, batch_size: 2, grad_accum: 1, warmup_steps: 5}

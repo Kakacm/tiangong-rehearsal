@@ -19,6 +19,8 @@ def evaluate(task, bank, policy, seed, horizon, record=False, trace=False, quali
     lanes = torch.arange(env.count, device=env.device)
     clip = lanes % clip_count
     human_branch = (lanes >= clip_count) & (lanes < used)
+    if hasattr(policy, "mixture"):
+        human_branch = (lanes // clip_count) % len(policy.encoders)
     generator = torch.Generator(device=env.device).manual_seed(seed)
     delays = draw_delays(env.drives, clip_count, generator, env.device, env.servo)
     env.queue.delay.copy_(delays[clip])

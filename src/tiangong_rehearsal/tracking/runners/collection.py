@@ -6,7 +6,7 @@ from ..tasks.state import history_step, split
 
 
 class PhysicalCollector:
-    def __init__(self, task, bank, domain, seed):
+    def __init__(self, task, bank, domain, seed, mixture=None):
         self.task, self.bank, self.domain = task, bank, domain
         env = task.env
         self.generator = torch.Generator(device=env.device).manual_seed(seed)
@@ -14,7 +14,8 @@ class PhysicalCollector:
         self.frame = torch.zeros_like(lanes)
         self.clip = self.frame.clone()
         self.reset_bin = self.frame.clone()
-        self.human_branch = torch.zeros_like(lanes, dtype=torch.bool)
+        self.mixture = mixture
+        self.human_branch = torch.zeros_like(lanes, dtype=torch.bool if mixture is None else torch.long)
         self.previous_action = torch.zeros(env.count, task.action_dim, device=env.device)
         self.history = torch.zeros(env.count, 10, task.proprio_dim, device=env.device)
         self.origin_xy = torch.zeros(env.count, 2, device=env.device)
@@ -32,7 +33,7 @@ class PhysicalCollector:
         self.episode_steps[ids] = 0
         self.human_branch[ids] = torch.randint(
             2, (len(ids),), device=self.task.device, generator=self.generator
-        ).bool()
+        ).bool() if self.mixture is None else torch.multinomial(self.mixture, len(ids), True, generator=self.generator)
         self.domain.reset_delays(ids, self.generator)
         self.task.reset_pose(self.bank, frame, ids)
         current = self.task.read()[ids]

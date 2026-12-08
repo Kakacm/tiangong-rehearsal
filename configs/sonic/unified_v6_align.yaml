@@ -1,0 +1,4 @@
+modalities: [human_ego, smpl, teleop]
+lr: 0.0003
+steps: 30000
+batch_size: 512

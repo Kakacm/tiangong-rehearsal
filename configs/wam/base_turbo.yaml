@@ -1,0 +1,4 @@
+grid: {dt_ns: 20000000, horizon: 50, dt_vis_ms: 125, future_frames: 8}
+model: {init: pretrained_1_3b, hidden_size: 1536, layers: 30, heads: 12, ffn_dim: 8960}
+codec: {video: wan, bridge_mode: carry_safe_continuous, latent_channels: 48}
+train: {lr: 0.00005, batch_size: 8, grad_accum: 2, bf16: true}

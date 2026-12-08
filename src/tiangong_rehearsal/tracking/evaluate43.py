@@ -18,7 +18,7 @@ from .runners.repeatability import absolute_gate_intervals, repeat_statistics
 from .tasks.reference_bank import panel_spans
 from .runners.evaluation import evaluate
 from .tasks.domain_randomization import DomainRandomization
-from .models.sonic import policy_from_config
+from ..sonic.supermimic import tracking_policy
 
 from .config.load import load_run_config
 from .tasks.tiangong import TrackingTask
@@ -197,9 +197,11 @@ def replay(
         if env.meta["xml_sha256"] != setup["asset"]:
             raise ValueError("Physical asset fingerprint mismatch")
         task = TrackingTask(env, cfg.task)
+        policy = tracking_policy(cfg).to(device)
+        if cfg.algo.unified_config:
+            task.paired_window_dir = policy.net.cfg.paired_window_dir
         bank = task.reference_bank(spans)
         DomainRandomization(env, 2 * len(spans), cfg.algo.seed + 13)
-        policy = policy_from_config(cfg).to(device)
         results, traces = {}, {}
         phases = (
             [("after", checkpoint_name)]

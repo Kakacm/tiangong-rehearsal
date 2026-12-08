@@ -141,7 +141,8 @@ class TrackingTask:
         return proprio(state, action, self.neutral, self.cfg.observations.head_hand_conditioning)
 
     def reference_bank(self, spans):
-        return ReferenceMotionBank(spans, self.fk, self.device, self.action_mode, self.reward_max, self.tokenizer)
+        return ReferenceMotionBank(spans, self.fk, self.device, self.action_mode, self.reward_max, self.tokenizer,
+                                   getattr(self, "paired_window_dir", None))
 
     def drive_command(self, action, offset, bank, next_frame, window, hand):
         if self.cfg.action.head_hand == "decoder":
