@@ -44,7 +44,7 @@ class StreamBlock(WanTransformerBlock):
 
 
 class MultiStreamDiT(nn.Module):
-    def __init__(self,cfg):
+    def __init__(self,cfg,load_pretrained=True):
         super().__init__()
         m,c = cfg.model,cfg.codec
         d = m.hidden_size
@@ -56,7 +56,7 @@ class MultiStreamDiT(nn.Module):
         self.pixel_in = nn.Linear(c.latent_channels*c.patch**2,d)
         self.pixel_out = nn.Linear(d,c.latent_channels*c.patch**2)
         self.output_modulation = nn.Parameter(torch.zeros(1,2,d))
-        if m.init == "pretrained_1_3b":
+        if m.init == "pretrained_1_3b" and load_pretrained:
             path = snapshot(m.pretrained_path)
             source = WanTransformer3DModel.from_pretrained(path/"transformer" if (path/"transformer").is_dir() else path,
                                                            local_files_only=True)
@@ -77,10 +77,13 @@ class MultiStreamDiT(nn.Module):
                 b = source.proj_out.bias.view(c.patch**2,s.out_channels).T.reshape(-1)
                 self.pixel_out.weight.copy_(w.repeat(repeat,1))
                 self.pixel_out.bias.copy_(b.repeat(repeat))
+        elif m.init == "pretrained_1_3b":
+            self.condition = WanTimeTextImageEmbedding(d,m.time_dim,6*d,m.pretrained_text_dim)
+            self.text_adapter = nn.Linear(c.language_dim,m.pretrained_text_dim) if c.language_dim!=m.pretrained_text_dim else nn.Identity()
         elif m.init != "tiny_150m":
             raise ValueError(f"Unknown DiT initialization {m.init}")
         for i in range(m.layers):
-            if m.init == "pretrained_1_3b":
+            if m.init == "pretrained_1_3b" and load_pretrained:
                 with torch.device("meta"):
                     block = StreamBlock(d,m.ffn_dim,m.heads,cross_attn_norm=True)
                 block.load_state_dict(source.blocks[i].state_dict(),assign=True,strict=True)

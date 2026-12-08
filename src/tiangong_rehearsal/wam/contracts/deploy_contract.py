@@ -25,7 +25,7 @@ class DeployContract:
     dt_ns: int = 20_000_000
 
     def __post_init__(self):
-        if (self.schema_version, self.control_hz, self.action_horizon, self.dt_ns) != (1, 50, 50, 20_000_000):
+        if (self.schema_version, self.control_hz, self.dt_ns) != (1, 50, 20_000_000) or self.action_horizon not in (50,80):
             raise ContractMismatchError("Unsupported deployment schema or control clock")
         if tuple(self.drive_names) != control_joints():
             raise ContractMismatchError("Tiangong drive order differs")

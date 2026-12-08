@@ -107,6 +107,7 @@ class CodecConfig:
 @dataclass
 class ModelConfig:
     init: str = "pretrained_1_3b"
+    pretrained_text_dim: int = 4096
     pretrained_path: str = "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
     hidden_size: int = 1536
     layers: int = 30

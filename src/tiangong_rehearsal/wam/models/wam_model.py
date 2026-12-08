@@ -31,11 +31,11 @@ class Prediction:
 
 
 class WAMModel(nn.Module):
-    def __init__(self,cfg):
+    def __init__(self,cfg,load_pretrained=True):
         super().__init__()
         self.cfg = cfg
         d,m = cfg.model.hidden_size,cfg.model
-        self.dit = MultiStreamDiT(cfg)
+        self.dit = MultiStreamDiT(cfg,load_pretrained)
         self.state = StateEncoder(d,m.state_tokens)
         self.keyframe = KeyframeHead(d,cfg.codec.action_dim+58,m.kf_motion_tokens)
         self.action = ActionHead(d,cfg.codec.action_dim)

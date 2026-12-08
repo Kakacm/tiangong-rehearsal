@@ -248,6 +248,10 @@ class MixtureCursor:
         self.weights = torch.tensor([weights[k] for k in self.names],dtype=torch.float64)
         self.seed,self.rank,self.world_size,self.draw,self.size = seed,rank,world_size,0,len(dataset)
 
+    def __iter__(self):
+        while True:
+            yield self.next()
+
     def next(self):
         index = self.draw*self.world_size+self.rank
         g = torch.Generator().manual_seed(self.seed+index)
