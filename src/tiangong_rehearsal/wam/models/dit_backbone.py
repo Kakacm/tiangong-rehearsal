@@ -14,6 +14,7 @@ from diffusers.models.transformers.transformer_wan import (
 
 from ..tokenizers.base import snapshot
 from .attention_mask import attention_mask, rotate, rotary_angles
+from .heads import patchify, unpatch
 
 
 @dataclass
@@ -57,6 +58,12 @@ class StreamBlock(WanTransformerBlock):
 
 
 class MultiStreamDiT(nn.Module):
+    def encode_pixels(self, z, p, observed):
+        return self.pixel_in(patchify(z, p))
+
+    def decode_pixels(self, x, shape, p):
+        return unpatch(self.pixel_out(x), shape, p)
+
     def __init__(self, cfg, load_pretrained=True):
         super().__init__()
         m, c = cfg.model, cfg.codec

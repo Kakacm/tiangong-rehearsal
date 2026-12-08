@@ -1,4 +1,4 @@
-"""Frozen Wan 2.2 TI2V causal posterior mode, in the pretrained standardized latent space."""
+"""Frozen Wan causal posterior mode using the statistics of the selected VAE."""
 
 import json
 from pathlib import Path
@@ -45,7 +45,7 @@ def _original_weights(path):
 
 
 class WanVideoVAE(nn.Module):
-    def __init__(self, path, device="cpu"):
+    def __init__(self, path, device="cpu", *, channels=48):
         super().__init__()
         from diffusers import AutoencoderKLWan
 
@@ -56,12 +56,13 @@ class WanVideoVAE(nn.Module):
             folder = path / "vae" if (path / "vae").is_dir() else path
             model = AutoencoderKLWan.from_pretrained(folder, local_files_only=True)
         c = model.config
-        if (c.z_dim, c.scale_factor_temporal, c.scale_factor_spatial) != (48, 4, 16):
-            raise ValueError("Expected a Wan 2.2 TI2V 48-channel VAE")
+        self.stride = {16: 8, 48: 16}[channels]
+        if (c.z_dim, c.scale_factor_temporal, c.scale_factor_spatial) != (channels, 4, self.stride):
+            raise ValueError("Wan checkpoint and configured latent geometry differ")
         dtype = torch.bfloat16 if torch.device(device).type == "cuda" else torch.float32
         self.model = model.eval().requires_grad_(False).to(device=device, dtype=dtype)
         for key in ("latents_mean", "latents_std"):
-            self.register_buffer(key, torch.tensor(getattr(c, key), device=device).view(1, 48, 1, 1, 1))
+            self.register_buffer(key, torch.tensor(getattr(c, key), device=device).view(1, channels, 1, 1, 1))
 
     def prepare_for_serving(self):
         torch.nn.utils.convert_conv3d_weight_memory_format(self.model.encoder, torch.channels_last_3d)
@@ -95,8 +96,8 @@ class WanVideoVAE(nn.Module):
 
     def _encode(self, rgb):
         b, v, t, c, h, w = rgb.shape
-        if rgb.dtype != torch.uint8 or t % 4 != 1 or c != 3 or h % 16 or w % 16:
-            raise ValueError("Wan expects uint8 RGB [B,V,1+4k,3,16h,16w]")
+        if rgb.dtype != torch.uint8 or t % 4 != 1 or c != 3 or h % self.stride or w % self.stride:
+            raise ValueError("Wan expects uint8 RGB frames on its causal and spatial lattice")
         x = rgb.flatten(0, 1).transpose(1, 2).to(self.latents_mean.device)
         x = (x.float() / 127.5 - 1).to(self.model.dtype)
         latent = self.model.encode(x).latent_dist.mode().float()
@@ -106,7 +107,7 @@ class WanVideoVAE(nn.Module):
     @torch.no_grad()
     def decode(self, latent):
         b, v, t, c, _, _ = latent.shape
-        if c != 48 or t < 1 or not torch.isfinite(latent).all():
+        if c != self.latents_mean.shape[1] or t < 1 or not torch.isfinite(latent).all():
             raise ValueError("Invalid Wan video latent")
         z = latent.flatten(0, 1).transpose(1, 2).to(self.latents_std)
         x = self.model.decode((z * self.latents_std + self.latents_mean).to(self.model.dtype)).sample

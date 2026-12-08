@@ -121,7 +121,19 @@ class WAMEpisodeDataset(Dataset):
         self.cfg, self.snapshot, self.stats = cfg, snapshot, stats
         self.video, self.language, self.sonic, self.fk = video, language, sonic, fk
         self.cache, self.augment = cache, augment
-        self.index = [(r, t) for r in snapshot.episodes if r["split"] == split_name for t in r["anchors_ns"]]
+        if hasattr(snapshot, "commit"):
+            from .lance_store import AnchorIndex
+
+            commit = snapshot.commit
+            if stats.sha256 != commit["norm_stats_sha256"] or commit["history"] != [
+                cfg.grid.history,
+                cfg.grid.dt_vis_ms,
+                cfg.grid.dt_ns,
+            ]:
+                raise ValueError("Lance snapshot normalization or QC history differs from training")
+            self.index = AnchorIndex(snapshot.episodes, split_name, commit["anchor_spacing_ns"])
+        else:
+            self.index = [(r, t) for r in snapshot.episodes if r["split"] == split_name for t in r["anchors_ns"]]
         if not self.index:
             raise ValueError(f"Empty {split_name} split")
         self._loaded = None
@@ -133,14 +145,20 @@ class WAMEpisodeDataset(Dataset):
     def _episode(self, i):
         rec, ns = self.index[i]
         if self._loaded != rec["episode_id"]:
-            raw = load_file(str(self.snapshot.episode_path(rec)))
+            raw = (
+                self.snapshot.read_episode(rec)
+                if hasattr(self.snapshot, "read_episode")
+                else load_file(str(self.snapshot.episode_path(rec)))
+            )
             for name in ("state_ns", "image_ns", "frame_ns"):
                 _clock(name, raw[name])
             if (raw["state_ns"].diff() != self.cfg.grid.dt_ns).any():
                 raise ValueError("Expected 50 Hz state samples")
             if (
-                raw["images"].dtype != torch.uint8
-                or raw["images"].shape[1] != len(raw["image_ns"])
+                (
+                    "images" in raw
+                    and (raw["images"].dtype != torch.uint8 or raw["images"].shape[1] != len(raw["image_ns"]))
+                )
                 or len(raw["state"]) != len(raw["state_ns"])
                 or raw["state"].shape[1:] != (104,)
             ):
@@ -149,8 +167,16 @@ class WAMEpisodeDataset(Dataset):
             self._loaded, self._raw = rec["episode_id"], raw
         return rec, ns, self._raw
 
-    def _crop(self, raw):
-        h, w = raw["images"].shape[-2:]
+    def _rgb(self, rec, raw, rows):
+        if "images" in raw:
+            return raw["images"][:, rows]
+        return self.snapshot.read_images(rec, raw, rows)
+
+    def _crop(self, raw, rec=None):
+        if "images" in raw:
+            h, w = raw["images"].shape[-2:]
+        else:
+            h, w = rec["cameras"][0]["height"], rec["cameras"][0]["width"]
         ratio = self.cfg.train.crop_ratio if self.augment else 1.0
         ch, cw = round(h * ratio), round(w * ratio)
         return (
@@ -167,7 +193,7 @@ class WAMEpisodeDataset(Dataset):
         states = _past(self._capture_clock["state_ns"], ns + (torch.arange(10) - 9) * g.dt_ns)
         if raw["state_ns"][states[-1]] != ns:
             raise ValueError("Anchor is off the control grid")
-        rgb = crop_rgb(raw["images"][:, images], g, crop)[None]
+        rgb = crop_rgb(self._rgb(rec, raw, images), g, crop)[None]
         pose = proprio(raw["state"][states], raw["prev_action"][states], raw["neutral"], True)
         if self.language is None:
             if not rec.get("instruction_sha256") == hashlib.sha256(rec["task"].encode()).hexdigest():
@@ -195,7 +221,7 @@ class WAMEpisodeDataset(Dataset):
         if self.cache is not None:
             return self._cached(i).obs
         rec, ns, raw = self._episode(i)
-        return self._observation(rec, ns, raw, self._crop(raw))
+        return self._observation(rec, ns, raw, self._crop(raw, rec))
 
     def _actions(self, rows, raw, rec):
         device = next(self.sonic.parameters()).device
@@ -206,7 +232,7 @@ class WAMEpisodeDataset(Dataset):
         s = split(raw["state"][indices].to(device))
         qd = s.joint_vel.masked_fill(past_end.to(device)[..., None], 0)
         modality = rec["modality"]
-        if modality == "robot":
+        if modality == "robot" or rec.get("action_source") == "retargeted_robot":
             wire = self.sonic.encode_reference(dict(q=s.joint_pos, qd=qd, root_R=s.rotation), s.rotation[:, 0])
         else:
             encoder = self.sonic.encoders[modality]
@@ -252,7 +278,7 @@ class WAMEpisodeDataset(Dataset):
 
     def _cached(self, i):
         rec, ns = self.index[i]
-        shard, prefix, digest = self.cache["windows"][f"{rec['episode_id']}:{ns}"]
+        shard, prefix, digest, *text_shard = self.cache["windows"][f"{rec['episode_id']}:{ns}"]
         path = Path(self.cache["root"]) / shard
         if path not in self.snapshot.verified:
             from ...tracking.asset import sha
@@ -262,6 +288,15 @@ class WAMEpisodeDataset(Dataset):
             self.snapshot.verified.add(path)
         with safe_open(str(path), framework="pt") as f:
             data = {k[len(prefix) :]: f.get_tensor(k) for k in f.keys() if k.startswith(prefix)}
+        if text_shard:
+            from ...tracking.asset import sha
+
+            text_path = path.parent / (text_shard[0] + ".safetensors")
+            if text_path not in self.snapshot.verified:
+                if sha(text_path) != text_shard[0]:
+                    raise ValueError("Latent-cache instruction checksum mismatch")
+                self.snapshot.verified.add(text_path)
+            data.update(load_file(str(text_path)))
         batch = unflatten_batch(data)
         batch.validate(self.cfg)
         return batch
@@ -272,7 +307,7 @@ class WAMEpisodeDataset(Dataset):
             return self._cached(i)
         rec, ns, raw = self._episode(i)
         g = self.cfg.grid
-        crop = self._crop(raw)
+        crop = self._crop(raw, rec)
         obs = self._observation(rec, ns, raw, crop)
         anchor = int(_past(raw["state_ns"], torch.tensor(ns)))
         tick = anchor + torch.arange(g.horizon)
@@ -293,11 +328,21 @@ class WAMEpisodeDataset(Dataset):
         robot_ok = raw.get("robot_motion_ok", present)
         window_rows = (tick[:, None] + 5 * torch.arange(10)).clamp_max(len(present) - 1)
         valid = in_range & present[window_rows].all(-1)
+        key_ok = present[kr] & robot_ok[kr]
+        if rec.get("state_source") == "retargeted":
+            # Segments can stop before the annotated boundary. Keep visual and motion availability independent.
+            invalid = F.pad((~present).long().cumsum(0), (1, 0))
+            reference_end = all_rows + 46
+            whole_window = (reference_end <= len(present)) & (
+                invalid[reference_end.clamp_max(len(present))] == invalid[all_rows]
+            )
+            valid &= whole_window[:-1]
+            key_ok &= whole_window[-1]
         future_ns = ns + torch.arange(1, g.future_frames + 1) * g.dt_future_vis_ms * 1_000_000
         fi = _past(raw["image_ns"], future_ns)
-        future = crop_rgb(raw["images"][:, fi], g, crop)[None]
+        future = crop_rgb(self._rgb(rec, raw, fi), g, crop)[None]
         full = self.video.encode(torch.cat((obs.images, future), 2)).cpu()
-        key = crop_rgb(raw["images"][:, _past(raw["image_ns"], key_ns).reshape(1)], g, crop)[None]
+        key = crop_rgb(self._rgb(rec, raw, _past(raw["image_ns"], key_ns).reshape(1)), g, crop)[None]
         smpl_ok = torch.zeros_like(in_range)
         smpl = torch.zeros(g.horizon, 153)
         if "smpl_pose" in raw:
@@ -315,7 +360,7 @@ class WAMEpisodeDataset(Dataset):
             self.video.encode(key).cpu(),
             obs.view_mask.clone(),
             torch.cat((actions[-1], key_pose))[None],
-            (present[kr] & robot_ok[kr]).reshape(1),
+            key_ok.reshape(1),
             torch.tensor([binding.progress]),
             torch.tensor([binding.done]),
             torch.tensor([binding.has_subtask]),
@@ -336,9 +381,12 @@ class MixtureCursor:
     """Stateless per-global-draw RNG makes restart independent of worker prefetch."""
 
     def __init__(self, dataset, weights, seed, rank=0, world_size=1):
-        self.groups = {}
-        for i, (r, _) in enumerate(dataset.index):
-            self.groups.setdefault(r["modality"], []).append(i)
+        if hasattr(dataset.index, "groups"):
+            self.groups = dataset.index.groups
+        else:
+            self.groups = {}
+            for i, (r, _) in enumerate(dataset.index):
+                self.groups.setdefault(r["modality"], []).append(i)
         self.names = [k for k, v in weights.items() if v > 0]
         if any(k not in self.groups for k in self.names) or not self.names or any(v < 0 for v in weights.values()):
             raise ValueError("Mixture requests unavailable data")

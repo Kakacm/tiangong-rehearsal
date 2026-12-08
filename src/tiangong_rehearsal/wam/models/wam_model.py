@@ -3,7 +3,7 @@ import torch
 from torch import Tensor, nn
 
 from .dit_backbone import MultiStreamDiT
-from .heads import StateEncoder, KeyframeHead, ActionHead, MotionDecodeHead, ProgressHead, patchify, unpatch
+from .heads import StateEncoder, KeyframeHead, ActionHead, MotionDecodeHead, ProgressHead
 
 
 @dataclass
@@ -35,7 +35,12 @@ class WAMModel(nn.Module):
         super().__init__()
         self.cfg = cfg
         d, m = cfg.model.hidden_size, cfg.model
-        self.dit = MultiStreamDiT(cfg, load_pretrained)
+        if m.init == "cosmos_predict2_5":
+            from .dit_cosmos import CosmosStreamDiT
+
+            self.dit = CosmosStreamDiT(cfg, load_pretrained)
+        else:
+            self.dit = MultiStreamDiT(cfg, load_pretrained)
         self.state = StateEncoder(d, m.state_tokens)
         self.keyframe = KeyframeHead(d, cfg.codec.action_dim + 58, m.kf_motion_tokens)
         self.action = ActionHead(d, cfg.codec.action_dim)
@@ -44,6 +49,10 @@ class WAMModel(nn.Module):
         self.prog_query = nn.Parameter(torch.randn(1, 1, d) * 0.02)
         self.views = nn.Embedding(m.max_views, d)
         self.types = nn.Embedding(7, d)
+        if m.init == "cosmos_predict2_5":
+            # Newly learned stream and camera offsets start at the native patch embedding.
+            nn.init.zeros_(self.views.weight)
+            nn.init.zeros_(self.types.weight)
 
     def forward(self, obs, noisy, times, cache=None):
         b, v = obs.view_mask.shape
@@ -67,7 +76,7 @@ class WAMModel(nn.Module):
         def visual(name, z, group, kind, time, start):
             _, _, t, _, h, w = z.shape
             h, w = h // p, w // p
-            x = self.dit.pixel_in(patchify(z.float(), p)).view(b, v, t * h * w, d)
+            x = self.dit.encode_pixels(z.float(), p, group == 0).view(b, v, t * h * w, d)
             x = x + self.views.weight[:v].to(x)[None, :, None]
             pos = torch.cartesian_prod(
                 torch.arange(start, start + t, device=dev), torch.arange(h, device=dev), torch.arange(w, device=dev)
@@ -111,7 +120,7 @@ class WAMModel(nn.Module):
         out = dict(zip(sizes, hidden.split(list(sizes.values()), dim=1), strict=True))
 
         def image(name, like):
-            return unpatch(self.dit.pixel_out(out[name]), like.shape, p)
+            return self.dit.decode_pixels(out[name], like.shape, p)
 
         velocity = Streams(
             image("kf_vis", noisy.kf_vis),

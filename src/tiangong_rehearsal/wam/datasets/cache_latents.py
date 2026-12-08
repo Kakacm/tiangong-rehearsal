@@ -16,15 +16,15 @@ from ...sonic.config import load_sonic_config
 from ...sonic.unified_policy import build_policy
 from ...tracking.asset import sha
 from ..configs.schema import load_wam_config
-from ..tokenizers.base import build_video, fingerprint
+from ..tokenizers.base import build_video, fingerprint, snapshot
 from ..tokenizers.language_vlm import CosmosLanguageEncoder
 from .episode_dataset import WAMEpisodeDataset, flatten_batch
-from .manifest import Snapshot, Normalization
+from .manifest import open_snapshot, Normalization
 
 
 def cache_identity(cfg, sonic):
     codec = cfg.codec
-    vae_path = Path(codec.vae_path).expanduser()
+    vae_path = snapshot(codec.vae_path) if codec.video == "wan21" else Path(codec.vae_path).expanduser()
     vae_source = vae_path / "vae" if (vae_path / "vae").is_dir() else codec.vae_path
     grid = asdict(cfg.grid)
     if grid["dt_future_vis_ms"] == grid["dt_vis_ms"]:
@@ -33,7 +33,7 @@ def cache_identity(cfg, sonic):
         version=2,
         dataset=cfg.data.manifest_sha256,
         norm=cfg.data.norm_stats_sha256,
-        vae=fingerprint(vae_source) if codec.video == "wan" else f"patch_debug/{codec.latent_channels}",
+        vae=fingerprint(vae_source) if codec.video in ("wan", "wan21") else f"patch_debug/{codec.latent_channels}",
         language=fingerprint(codec.language_path),
         language_layer=codec.language_layer,
         sonic=sonic.body_sha256,
@@ -61,7 +61,7 @@ def open_cache(directory, identity):
 def write_cache(dataset, directory, identity, shard_size=32, rank=0, world=1):
     root = cache_root(directory, identity)
     root.mkdir(parents=True, exist_ok=True)
-    windows = {}
+    windows, instructions = {}, {}
     for start in range(rank * shard_size, len(dataset), world * shard_size):
         tensors, members = {}, {}
         for i in range(start, min(start + shard_size, len(dataset))):
@@ -70,15 +70,29 @@ def write_cache(dataset, directory, identity, shard_size=32, rank=0, world=1):
                 batch = dataset[i]
             batch = replace(batch, obs=replace(batch.obs, images=None))
             prefix = f"{i}."
-            tensors.update({prefix + k: v.to("cpu", copy=True).contiguous() for k, v in flatten_batch(batch).items()})
             rec, ns = dataset.index[i]
-            members[f"{rec['episode_id']}:{ns}"] = prefix
+            data = flatten_batch(batch)
+            text_shard = None
+            if dataset.cfg.model.init == "cosmos_predict2_5":
+                # The native Reason1 prompt can exceed 100 MB. Share it across windows and shards.
+                text_data = {k: data.pop(k).cpu().contiguous() for k in ("obs.instruction_emb", "obs.instruction_mask")}
+                if rec["task"] not in instructions:
+                    tmp = root / (uuid4().hex + ".tmp")
+                    save_file(text_data, str(tmp))
+                    text_sha = sha(tmp)
+                    os.replace(tmp, root / (text_sha + ".safetensors"))
+                    instructions[rec["task"]] = text_sha
+                text_shard = instructions[rec["task"]]
+            tensors.update({prefix + k: v.to("cpu", copy=True).contiguous() for k, v in data.items()})
+            members[f"{rec['episode_id']}:{ns}"] = (prefix, text_shard)
         tmp = root / (uuid4().hex + ".tmp")
         save_file(tensors, str(tmp))
         digest = sha(tmp)
         name = digest + ".safetensors"
         os.replace(tmp, root / name)
-        windows.update({k: (name, v, digest) for k, v in members.items()})
+        for k, (prefix, text_sha) in members.items():
+            entry = (name, prefix, digest)
+            windows[k] = (*entry, text_sha) if text_sha else entry
     return windows
 
 
@@ -95,7 +109,7 @@ def publish(directory, identity, pieces):
 
 
 def build_dataset(cfg, split, device, *, video=None, sonic=None, language=None, force_raw=False, augment=False):
-    snap = Snapshot(cfg.data.manifest, cfg.data.manifest_sha256)
+    snap = open_snapshot(cfg.data.manifest, cfg.data.manifest_sha256)
     stats = Normalization.read(cfg.data.norm_stats, cfg.data.norm_stats_sha256)
     scfg = load_sonic_config(cfg.sonic_config)
     if cfg.data.cache_dir and not force_raw:
@@ -103,7 +117,10 @@ def build_dataset(cfg, split, device, *, video=None, sonic=None, language=None, 
         return WAMEpisodeDataset(cfg, snap, stats, split, cache=cache)
     if sonic is None:
         sonic = build_policy(scfg).eval().to(device)
-    if not scfg.unified_checkpoint and any(r["modality"] != "robot" and r["split"] == split for r in snap.episodes):
+    if not scfg.unified_checkpoint and any(
+        r["modality"] != "robot" and r.get("action_source") != "retargeted_robot" and r["split"] == split
+        for r in snap.episodes
+    ):
         raise ValueError("Non-robot labels require aligned Unified SONIC weights")
     if video is None:
         video = build_video(cfg.codec, device)
@@ -133,7 +150,7 @@ def main():
     try:
         scfg = load_sonic_config(cfg.sonic_config)
         identity = cache_identity(cfg, scfg)
-        snap = Snapshot(cfg.data.manifest, cfg.data.manifest_sha256)
+        snap = open_snapshot(cfg.data.manifest, cfg.data.manifest_sha256)
         pieces = {}
         for split in sorted({r["split"] for r in snap.episodes}):
             dataset = build_dataset(cfg, split, device, force_raw=True, augment=split == "train")

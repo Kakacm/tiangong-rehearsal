@@ -124,6 +124,10 @@ class CodecConfig:
     bridge_mode: str = "carry_safe_continuous"
 
     @property
+    def spatial_stride(self):
+        return 8 if self.video == "wan21" else 16
+
+    @property
     def action_dim(self):
         return {"carry_safe_continuous": 78, "direct_104d": 104}[self.bridge_mode]
 
@@ -231,13 +235,15 @@ class WAMExperimentConfig:
     sonic_config: str = str(paths.CONFIGS / "sonic/unified_v6_align.yaml")
 
     def __post_init__(self):
-        if self.codec.video not in ("wan", "patch_debug") or self.codec.bridge_mode not in (
+        if self.codec.video not in ("wan21", "wan", "patch_debug") or self.codec.bridge_mode not in (
             "carry_safe_continuous",
             "direct_104d",
         ):
             raise ValueError("Unknown video codec or SONIC bridge")
-        if self.codec.latent_channels != {"wan": 48, "patch_debug": 3072}[self.codec.video]:
+        if self.codec.latent_channels != {"wan21": 16, "wan": 48, "patch_debug": 3072}[self.codec.video]:
             raise ValueError("Codec latent channel count differs from its representation")
+        if self.model.init == "cosmos_predict2_5" and self.codec.video != "wan21":
+            raise ValueError("The GR00T 2 base backbone requires native Wan 2.1 latents")
         if (
             min(
                 self.model.layers,
@@ -251,8 +257,8 @@ class WAMExperimentConfig:
                 self.codec.patch,
             )
             < 1
-            or self.grid.width % (16 * self.codec.patch)
-            or self.grid.height % (16 * self.codec.patch)
+            or self.grid.width % (self.codec.spatial_stride * self.codec.patch)
+            or self.grid.height % (self.codec.spatial_stride * self.codec.patch)
             or (self.model.hidden_size // self.model.heads) % 2
         ):
             raise ValueError("Invalid transformer or patch geometry")

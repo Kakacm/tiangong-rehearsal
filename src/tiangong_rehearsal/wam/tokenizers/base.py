@@ -23,7 +23,8 @@ def snapshot(path):
     local = Path(path).expanduser()
     if local.exists():
         return local.resolve()
-    return Path(snapshot_download(str(path), local_files_only=True))
+    repo, _, revision = str(path).partition("@")
+    return Path(snapshot_download(repo, revision=revision or None, local_files_only=True))
 
 
 def fingerprint(path):
@@ -46,10 +47,10 @@ def fingerprint(path):
 
 
 def build_video(cfg, device):
-    if cfg.video == "wan":
+    if cfg.video in ("wan", "wan21"):
         from .video_wan import WanVideoVAE
 
-        return WanVideoVAE(cfg.vae_path, device)
+        return WanVideoVAE(cfg.vae_path, device, channels=cfg.latent_channels)
     if cfg.video == "patch_debug":
         from .video_patch_debug import PatchVideoCodec
 

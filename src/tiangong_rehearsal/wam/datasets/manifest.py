@@ -40,6 +40,20 @@ class Normalization:
         return x * self.std[name].to(x) + self.mean[name].to(x)
 
 
+def open_snapshot(path, digest):
+    import hashlib
+
+    payload = Path(path).read_bytes()
+    if hashlib.sha256(payload).hexdigest() != digest:
+        raise ValueError("Dataset snapshot SHA-256 mismatch")
+    data = json.loads(payload)
+    if data.get("schema_version") == 2:
+        from .lance_store import LanceSnapshot
+
+        return LanceSnapshot(path, digest, data)
+    return Snapshot(path, digest)
+
+
 class Snapshot:
     def __init__(self, path, digest):
         self.path = Path(path)

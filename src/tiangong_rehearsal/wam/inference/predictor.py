@@ -128,7 +128,8 @@ class WAMPredictor:
                     layer.to(dtype=torch.bfloat16)
             if self.model.cfg.rtc.compile_inference:
                 for block in self.model.dit.blocks:
-                    block.attn1.fuse_projections()
+                    if self.model.cfg.model.init != "cosmos_predict2_5":
+                        block.attn1.fuse_projections()
                     block.compile(fullgraph=True, dynamic=False, options={"triton.cudagraphs": False})
                 self.video.prepare_for_serving()
                 self.bridge.tokenizer.compile(fullgraph=True, dynamic=False, options={"triton.cudagraphs": False})

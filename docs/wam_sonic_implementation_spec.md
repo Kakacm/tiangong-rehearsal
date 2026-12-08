@@ -14,10 +14,7 @@
 3. **Anchor Neck + Revo2 Hand Tokenizer Checkpoint**:
    - Relative path: `data/tracking/head_hand/tokenizer_v1/head_hand.pt`
    - Verified SHA-256: `2cf6019fee17d3c6d23c8de90152a996d9314beac230581d99f001be8bc780be`
-4. **Locally Cached Foundation Weights (`~/.cache/huggingface/hub`)**:
-   - Video VAE (Turbo, locked default): `Wan-AI/Wan2.2-TI2V-5B` (`4x` temporal, `16x16` spatial compression).
-   - Video DiT Pretrained Init: `Wan-AI/Wan2.1-T2V-1.3B` (or `nvidia/Cosmos-Predict2.5-2B` when staged; plus `tiny_150m` from-scratch config for unit/CI tests).
-   - Language Encoder (frozen): `nvidia/Cosmos-Reason2-2B`.
+4. **Production foundation weights**. The three training stages inherit `configs/wam/base_groot2.yaml`, which pins the Hugging Face revisions for the Cosmos-Predict2.5-2B base/pre-trained EMA, Wan2.1 VAE and frozen Cosmos-Reason1-7B. The legacy `base_turbo.yaml` recipe pairs the adapted Wan2.1-1.3B backbone with Wan2.2 and Reason2.
 5. **Reusable Existing Modules (Do NOT Duplicate)**:
    - `src/tiangong_rehearsal/tracking/models/sonic.py` (`BodySonic`, `TokenPolicy`, `FSQ_LEVELS=32`, `_BodyFSQ`, `body_features`)
    - `src/tiangong_rehearsal/tracking/models/head_hand.py` (`HeadHandTokenizer`, `load_tokenizer`)
@@ -41,8 +38,8 @@
 ## 1. Design Provenance: Original GR00T 2 / SONIC vs. Autonomous Design
 
 ### 1.1 Inherited from GR00T 2 Whitepaper (`gr00t2_whitepaper.pdf`)
-- **Visual Compression (`GR00T 2 Turbo`, Sec. 2 p.6, Sec. I.1 p.114)**: Frozen `Wan 2.2` causal Video VAE (`4x` temporal, `16x16` spatial). At `224 x 320` (`H x W`), each latent frame produces `14 x 20 = 280` spatial cells (or patchified to `70` DiT tokens at `2x2` patch size) per camera view, plus learned camera-view embeddings. Observation history is `5` RGB frames over `0.8 s` (`5 Hz`), compressed by causal Wan VAE (`1 + (5-1)/4 = 2` latent frames).
-- **Language Conditioning (Sec. 2 p.5, Sec. 4.6.1 p.23)**: Frozen `Cosmos-Reason2-2B` extracts token-level hidden states injected into DiT blocks via Cross-Attention. Text K/V tensors are cached across denoising steps and across chunks while the language instruction is unchanged.
+- The GR00T 2 base visual encoder uses the frozen Wan 2.1 VAE. A 224 × 320 image yields a 16-channel 28 × 40 latent grid and 280 spatial tokens with 2 × 2 patches. The legacy Turbo grid has 70 tokens per latent frame.
+- Frozen Cosmos-Reason1-7B encodes the task instruction for cross-attention. The Cosmos base checkpoint supplies its trained text projection. Text keys and values can be reused across replans.
 - **Flow Matching Objective (Sec. F.1.1 Eq. 10, p.84)**: Noise-minus-data linear interpolation:
   $$\mathbf{x}_\sigma = (1 - \sigma)\mathbf{x}_0 + \sigma\boldsymbol{\epsilon}, \quad \mathbf{v}_{\text{target}} = \boldsymbol{\epsilon} - \mathbf{x}_0, \quad \sigma \in [0, 1], \quad \boldsymbol{\epsilon} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$$
   Euler step from $\sigma_k \to \sigma_{k+1}$ (`0` = clean data, `1` = pure noise): $\mathbf{x}_{\sigma_{k+1}} = \mathbf{x}_{\sigma_k} + (\sigma_{k+1} - \sigma_k)\mathbf{v}_\theta(\mathbf{x}_{\sigma_k}, \sigma_k)$.
@@ -60,16 +57,17 @@
    - *Our Design*: Streams inside `MultiStreamDiT` follow the causal dependency order:
      $$[\text{Obs Video } \mathbf{V}_{\le t},\; \text{Proprio } \mathbf{s}_t] \longrightarrow [\text{Keyframe } \mathbf{Z}_{\text{kf}}] \longrightarrow [\text{SONIC Action Trunk } \mathbf{Z}_{\text{act}}] \longrightarrow [\text{Future Video } \mathbf{V}_{\text{fut}},\; \text{Future Motion } \mathbf{M}_{\text{fut}}]$$
      This directly satisfies two modes with one network:
-     - **World Model Training & Imagination (`predict_world`)**: Given current image(s) $\mathbf{I}_{\le t}$ + any `50`-step SONIC token trunk $\mathbf{Z}_{\text{act}}$ (predicted by WAM, or encoded from human/SMPL/teleop, or candidate rollouts), the World Stream denoises $\hat{\mathbf{V}}_{\text{fut}}$ -> `Wan 2.2 VAE.decode` -> **pixel-level future RGB video**, and `MotionDecodeHead` outputs **future robot motion** (`43D q + root6d + 3D FK keypoints`) and **optional SMPL motion** (`24x6D + root`).
+     - **World Model Training & Imagination (`predict_world`)**: Given current image(s) $\mathbf{I}_{\le t}$ + any `50`-step SONIC token trunk $\mathbf{Z}_{\text{act}}$ (predicted by WAM, or encoded from human/SMPL/teleop, or candidate rollouts), the World Stream denoises $\hat{\mathbf{V}}_{\text{fut}}$ -> `Wan 2.1 VAE.decode` -> **pixel-level future RGB video**, and `MotionDecodeHead` outputs **future robot motion** (`43D q + root6d + 3D FK keypoints`) and **optional SMPL motion** (`24x6D + root`).
      - **Low-Latency Real-Time Control (`predict_policy`)**: Because $\mathbf{Z}_{\text{kf}}$ and $\mathbf{Z}_{\text{act}}$ do **not** depend on $\mathbf{V}_{\text{fut}}$ or $\mathbf{M}_{\text{fut}}$ in the causal block mask, real-time deployment can run **only** `[Obs -> Z_kf -> Z_act]` without computing or decoding future video pixels (`< 25 ms` on RTX 5090), while keeping full world-model co-training benefits!
 2. **Subtask-Decomposing Keyframe Stream (`Z_kf`) & Progress/Completion Head**:
    - Given only `(I_<=t, s_t, L_T1)` during subtask $k$'s half-open interval $t \in [a_k, b_k)$, WAM predicts $\mathbf{Z}_{\text{kf}} = (\mathbf{z}_{\text{kf}}^{\text{vis}}, \mathbf{z}_{\text{kf}}^{\text{mot}})$ targeting the **end of active subtask $k$** ($t_{\text{kf}} = b_k - 1$). When execution advances into subtask $k+1$ ($t \in [a_{k+1}, b_{k+1})$), the target seamlessly shifts to $b_{k+1} - 1$.
-   - $\mathbf{z}_{\text{kf}}^{\text{vis}}$ lives in the **exact `Wan 2.2 VAE` single-frame latent space**, decoding directly via frozen `Wan 2.2 VAE.decode` into the **pixel-level subtask keyframe image**.
+   - $\mathbf{z}_{\text{kf}}^{\text{vis}}$ lives in the **exact `Wan 2.1 VAE` single-frame latent space**, decoding directly via frozen `Wan 2.1 VAE.decode` into the **pixel-level subtask keyframe image**.
    - $\mathbf{z}_{\text{kf}}^{\text{mot}}$ decodes into the **keyframe SONIC token & keyframe robot/SMPL posture**.
    - `ProgressHead` reads pooled `[Obs, Z_kf]` features to output `(subtask_progress, episode_progress, subtask_done_logit, task_done_logit)`.
 3. **Carry-Safe `64D + 14D <-> 104D` Neck/Hand Bridge (Zero-Retrain `body_v5` Compatibility)**:
    - `HeadHandTokenizer` (`head_hand.py` L42–69) encodes joint angles using base-32 radix digits `value = 32 * coarse + fine`. Under continuous Flow Matching, a `31 -> 32` transition causes a full-scale `fine: 31 -> 0` cliff; a 1-bin desync causes a `3.1%` finger jump.
-   - *Solution*: On the **WAM <-> SONIC S0 wire interface**, packets are **always standard `104D` SONIC tokens (`64D` body FSQ + `40D` `head_hand_tokens`)** so `body_v5/final.pt` runs unmodified. Inside WAM's Flow Matching head (`bridge_mode="carry_safe_continuous"`, default), DiT denoises `[64D body_fsq | 14D normalized_neck_hand_q]` (`78D` smooth space), then deterministically runs `HeadHandTokenizer.encode` over the predicted `50 Hz` trajectory (`< 0.05 ms`) to emit exact carry-consistent `104D` SONIC tokens + `14D` commands. A config toggle (`bridge_mode="direct_104d"`) also supports direct `104D` denoising for ablation or smooth v6 tokenizers.
+   - The wire packet contains 64 body FSQ values and 40 neck/hand values. The default 78D WAM trunk keeps the body values and 14 continuous next-tick joint commands. The design target is to reconstruct the packet from the predicted 50 Hz trajectory.
+   - The current packet builder encodes each predicted command as a ten-sample held pose with zero velocity. This preserves the command with high precision but changes the 12 learned motion-context entries on moving examples. The reference tokenizer samples offsets 0 through 45 control ticks in increments of five. Re-encoding a trajectory therefore needs the current pose, estimated velocities and a policy for the last 0.9 s of lookahead. The `direct_104d` configuration trains the action head on all 104 wire entries and preserves the original context when the predicted entries are exact.
 4. **Frozen-Anchor Multi-Modal SONIC `S0` (`UnifiedSonicPolicy`)**:
    - Anchors on `body_v5/final.pt` (`E_robot`, `FSQ`, `kin`, `control`) and trains pluggable `E_human`, `E_smpl`, `E_teleop` encoders + kinematic `MotionDecoder` into the exact same `104D` token space, followed by optional Newton SuperMimic multi-branch co-tuning.
 
@@ -82,7 +80,7 @@
 - **WAM `S1` Action Trunk**: `H = 50` steps at `50 Hz` = **`1.00 s`** lookahead (`1:1` tick alignment with `S0`, zero token interpolation; configurable to `H = 80` for `1.60 s`).
 - The default observation uses five `224 x 320` RGB frames per camera at `grid.dt_vis_ms = 200`. Target offsets are `[-800, -600, -400, -200, 0] ms` relative to the control anchor. Each sample takes the most recent captured frame at or before its target. Up to four camera slots are available, with a stable slot order and a `view_mask` for absent cameras.
 - The world decoder predicts eight future frames at `grid.dt_future_vis_ms = 125`. Their target offsets are `[125, 250, 375, 500, 625, 750, 875, 1000] ms`. This covers the one-second control plan.
-- The causal Wan 2.2 VAE encodes the five history frames followed by the eight future frames in presentation order. The `13 = 1 + 4 * 3` clip yields two context latents and two future latents. The subtask keyframe is encoded independently from one RGB frame.
+- The causal Wan 2.1 VAE encodes the five history frames followed by the eight future frames in presentation order. The `13 = 1 + 4 * 3` clip yields two context latents and two future latents. The subtask keyframe is encoded independently from one RGB frame.
 - Checkpoints and caches bind the sampling grid. Regenerate the QC window index and latent cache when switching from an 8 Hz observation to the longer 5 Hz history.
 
 ### 2.2 Strict Tensor Schema
@@ -91,15 +89,15 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `obs.images` | `[B, V, 5, 3, 224, 320]` | `uint8` -> `bf16` | Camera optical RGB, normalized to `[-1, 1]` | `obs.view_mask: [B, V]` (`bool`) |
 | `obs.proprio` | `[B, 10, 121]` | `fp32` | Pelvis-local `93D` body (`g, w, q-q0, qd, prev_a`) + `28D` neck/hand `(q, qd)` at `50 Hz` | Exact `tracking/tasks/state.py` |
-| `obs.instruction_emb` | `[B, L_txt, D_vlm]` | `bf16` | Frozen `Cosmos-Reason2-2B` last/penultimate norm hidden states for **T1** task | `obs.instruction_mask: [B, L_txt]` |
+| `obs.instruction_emb` | `[B, L_txt, D_vlm]` | `bf16` | Frozen `Cosmos-Reason1-7B` concatenated standardized layer features (512 tokens × 100352 features) for **T1** task | `obs.instruction_mask: [B, L_txt]` |
 | `obs.anchor_ns` | `[B]` | `int64` | Monotonic episode capture clock in nanoseconds ($t_0$) | Strictly causal: all `obs` $\le t_0$ |
 | `obs.rtc_prefix` | `[B, 50, D_act]` | `fp32` | Optional committed action trunk prefix (`0` if cold start) | `obs.rtc_mask: [B, 50]` (`bool`) |
-| `sup.kf_vis_latent` | `[B, V, 1, C_vae, 14, 20]` | `bf16` | `Wan 2.2` single-frame latent at $t_{\text{kf}} = b_k - 1$, standardized by Wan latent stats | `sup.has_kf_vis: [B, V]` |
+| `sup.kf_vis_latent` | `[B, V, 1, 16, 28, 40]` | `bf16` | `Wan 2.1` single-frame latent at $t_{\text{kf}} = b_k - 1$, standardized by Wan latent stats | `sup.has_kf_vis: [B, V]` |
 | `sup.kf_mot_target` | `[B, D_kf_mot]` | `fp32` | `78D` (or `104D`) SONIC token at $t_{\text{kf}}$ + `58D` pelvis-yaw-relative Tiangong pose (`43D q + 6D root_R + 3D root_dp + 6D wrists`) | `sup.has_kf_mot: [B]` |
 | `sup.progress` | `[B, 2]` | `fp32` | `(p_sub, p_ep)` clamped to `[0.0, 1.0]` | `sup.has_subtask: [B]` masks `p_sub` |
 | `sup.done` | `[B, 2]` | `fp32` | `(subtask_done, task_done)` in `{0.0, 1.0}` (`1.0` when $t_{\text{kf}} - t_0 \le \Delta_{\text{done}}$, default `0.10 s`) | `sup.has_subtask: [B]` masks `subtask_done` |
 | `sup.action_trunk` | `[B, 50, 78]` (cfg `104`) | `fp32` | `64D` Body FSQ `[-1,1]` + `14D` neck/hand normalized `[-1,1]` over $t_0 + j \cdot 20\text{ ms}$ | `sup.action_mask: [B, 50]` |
-| `sup.fut_vis_latent` | `[B, V, 2, C_vae, 14, 20]` | `bf16` | Causal `Wan 2.2` future video latents (`frames 5..12` of 13-frame clip) | `sup.has_fut_vis: [B, V]` |
+| `sup.fut_vis_latent` | `[B, V, 2, 16, 28, 40]` | `bf16` | Causal `Wan 2.1` future video latents (`frames 5..12` of 13-frame clip) | `sup.has_fut_vis: [B, V]` |
 | `sup.robot_motion` | `[B, 50, 58]` | `fp32` | Anchor-pelvis-yaw-aligned `43D q_rad + 3D root_pos + 6D root_rot6d + 6D wrist_pos`, Z-scored | `sup.robot_motion_mask: [B, 50]` |
 | `sup.smpl_motion` | `[B, 50, 153]` | `fp32` | Optional SMPL: anchor-yaw-aligned `3D trans + 6D root_orient + 24x6D body_pose`, Z-scored | `sup.smpl_motion_mask: [B, 50]` |
 
@@ -154,15 +152,15 @@
 All streams project to the DiT hidden dimension $D$ (e.g. `D = 1536` for `Wan2.1-1.3B` init, `D = 2048` for `Cosmos-2B` init, `D = 512` for `tiny_150m` test config) and concatenate into a single sequence divided into **4 ordered causal groups**:
 
 1. **Group 0 — Observation Context (`clean / noise-augmented`, $\sigma = \sigma_c$, `is_denoised = False`)**:
-   - `obs_vis_tokens`: `[B, N_obs_vis, D]` where $N_{\text{obs\_vis}} = V \times 2 \times 70$ (`Wan 2.2` `2x2` patchified `14x20 -> 7x10 = 70` tokens per latent frame per view; `140` tokens for 1 head view, `420` for 3 views) + 3D `(t, h, w)` RoPE + `view_embedding[v]`.
+   - `obs_vis_tokens` has shape `[B, V * 2 * 280, D]` on the base grid. Each camera has a view embedding and each patch has a temporal and spatial rotary position.
    - `obs_state_tokens`: `[B, 2, D]` (`StateEncoder` MLP mapping latest `proprio [B, 10, 121]` into 2 register tokens).
 2. **Group 1 — Subtask Keyframe & Progress (`flow time` $\sigma_{\text{kf}} \in [0, 1]$)**:
-   - `kf_vis_tokens`: `[B, V * 70, D]` (noisy `Wan 2.2` single-frame keyframe latent $\mathbf{z}_{\text{kf}, \sigma}^{\text{vis}}$ + `TimestepEncoder(sigma_kf)` + `view_embedding[v]`).
+   - `kf_vis_tokens`: `[B, V * 280, D]` (noisy `Wan 2.1` single-frame keyframe latent $\mathbf{z}_{\text{kf}, \sigma}^{\text{vis}}$ + `TimestepEncoder(sigma_kf)` + `view_embedding[v]`).
    - `kf_mot_token`: `[B, 2, D]` (noisy keyframe SONIC + pose latent $\mathbf{z}_{\text{kf}, \sigma}^{\text{mot}}$) + `prog_query_token`: `[B, 1, D]` (clean learnable query token at $\sigma=0$ for `ProgressHead`).
 3. **Group 2 — SONIC Action Trunk (`flow time` $\sigma_{\text{act}} \in [0, 1]$, per-token $\sigma=0$ on RTC prefix)**:
    - `action_tokens`: `[B, 50, D]` (`ActionEncoder` MLP mapping noisy `50 x 78D` action trunk + per-step `TimestepEncoder(sigma_act_step)` + 1D temporal RoPE).
 4. **Group 3 — Action-Conditioned Future World (`flow time` $\sigma_{\text{world}} \in [0, 1]$)**:
-   - `fut_vis_tokens`: `[B, V * 2 * 70, D]` (noisy `Wan 2.2` future video latents $\mathbf{V}_{\text{fut}, \sigma}$ + `TimestepEncoder(sigma_world)` + 3D RoPE continuing from Group 0).
+   - `fut_vis_tokens`: `[B, V * 2 * 280, D]` (noisy `Wan 2.1` future video latents $\mathbf{V}_{\text{fut}, \sigma}$ + `TimestepEncoder(sigma_world)` + 3D RoPE continuing from Group 0).
    - `fut_mot_tokens`: `[B, 50, D]` (optional learnable query/flow tokens when `enable_robot_motion_head` or `enable_smpl_motion_head` is `True`).
 
 **Additive Self-Attention Block Mask (`M[q_group, k_group]`)**:
@@ -184,10 +182,10 @@ Flow time sampling follows GR00T 2 / SD3 shifted logit-normal (or uniform $\math
    - Masked velocity MSE over non-prefix valid steps (`valid = sup.action_mask & ~obs.rtc_mask`):
      $$\mathcal{L}_{\text{act}} = \frac{\sum_{b,t} \text{valid}_{b,t} \|\hat{\mathbf{v}}^{\text{act}}_{b,t} - (\boldsymbol{\epsilon}_{b,t} - \mathbf{a}_{0, b,t})\|_2^2}{D_{\text{act}} \sum_{b,t} \text{valid}_{b,t}}$$
 2. **Action-Conditioned Future Video Flow Loss ($\mathcal{L}_{\text{fut\_vis}}$, weight `0.5`)**:
-   - Velocity MSE on `Group 3` `fut_vis_tokens` masked by `sup.has_fut_vis`. Decoded at eval/vis via frozen `Wan 2.2 VAE.decode(concat(obs_lat, hat_fut_lat))[:, :, 5:]` -> `[B, V, 8, 3, 224, 320]` pixel RGB frames.
+   - Velocity MSE on `Group 3` `fut_vis_tokens` masked by `sup.has_fut_vis`. Decoded at eval/vis via frozen `Wan 2.1 VAE.decode(concat(obs_lat, hat_fut_lat))[:, :, 5:]` -> `[B, V, 8, 3, 224, 320]` pixel RGB frames.
 3. **Keyframe Visual & Motion Flow Loss ($\mathcal{L}_{\text{kf\_vis}}$ weight `0.5`, $\mathcal{L}_{\text{kf\_mot}}$ weight `0.5`)**:
    - Velocity MSE on `kf_vis_tokens` (masked by `sup.has_kf_vis`) and `kf_mot_token` (masked by `sup.has_kf_mot`).
-   - At inference/vis, $\hat{\mathbf{z}}_{\text{kf}, 0}^{\text{vis}}$ decodes via `Wan 2.2 VAE.decode` -> `[B, V, 1, 3, 224, 320]` **pixel-level subtask keyframe image**; $\hat{\mathbf{z}}_{\text{kf}, 0}^{\text{mot}}$ decodes into keyframe SONIC token + keyframe robot pose.
+   - At inference/vis, $\hat{\mathbf{z}}_{\text{kf}, 0}^{\text{vis}}$ decodes via `Wan 2.1 VAE.decode` -> `[B, V, 1, 3, 224, 320]` **pixel-level subtask keyframe image**; $\hat{\mathbf{z}}_{\text{kf}, 0}^{\text{mot}}$ decodes into keyframe SONIC token + keyframe robot pose.
 4. **Future Motion Reconstruction & FK Consistency Loss ($\mathcal{L}_{\text{mot}}$, weight `0.3`, optional via config)**:
    - `MotionDecodeHead` maps `fut_mot_tokens` (which attend to `obs + action_trunk`) to:
      - `hat_robot_motion`: `[B, 50, 58]` (Huber loss on `43D q` + `3D root_pos` + `6D wrist_pos`, plus `fp32` geodesic/L2 loss on Gram-Schmidt `6D root_rot`, masked by `sup.robot_motion_mask`).
@@ -213,15 +211,32 @@ Given an episode annotated by `wam/annotations.py` with T1 global instruction `t
 2. **Fallback for T1-Only Episodes (`has_subtask = False`)**:
    - When an episode has a T1 instruction without T2 segments, treat the whole episode as $K=1$ with $t_{\text{kf}} = t_{\text{end}} - 1$, set `has_subtask = False` (masking `p_sub` and `done_sub`), while still supervising terminal keyframe `Z_kf`, `p_ep`, and `done_ep`.
 3. **Offline Latent Pre-Caching (`cache_latents.py`)**:
-   - Because `Wan 2.2 VAE`, `Cosmos-Reason2-2B`, and `UnifiedSonicPolicy` encoders are frozen during WAM training, provide an offline distributed CLI `python -m tiangong_rehearsal.wam.datasets.cache_latents` that precomputes shard-packed `.safetensors` / memory-mapped `.npy` latents keyed by `(dataset_sha256, vae_sha256, sonic_sha256)`. The `WAMEpisodeDataset` must support **both** cached-latent mode (for `5–10x` faster multi-node DiT training) and on-the-fly raw RGB + motion encoding mode (for validation, augmentation sweeps, and deployment parity tests) behind the exact same `WAMSupervisionBatch` output contract.
+   - Because `Wan 2.1 VAE`, `Cosmos-Reason1-7B`, and `UnifiedSonicPolicy` encoders are frozen during WAM training, provide an offline distributed CLI `python -m tiangong_rehearsal.wam.datasets.cache_latents` that precomputes shard-packed `.safetensors` / memory-mapped `.npy` latents keyed by `(dataset_sha256, vae_sha256, sonic_sha256)`. The `WAMEpisodeDataset` must support **both** cached-latent mode (for `5–10x` faster multi-node DiT training) and on-the-fly raw RGB + motion encoding mode (for validation, augmentation sweeps, and deployment parity tests) behind the exact same `WAMSupervisionBatch` output contract.
+
+### 5.2 Compressed pretraining data
+
+The Lance store has three versioned tables. Steps contain the 50 Hz state, previous 29D action and motion quality flags. Episodes contain capture clocks, the binding from camera rows to original presentation timestamps, T1/T2 annotations, source IDs and runs of eligible anchors. The media table contains chunks of the original compressed video bytes, deduplicated by SHA-256 across episodes and snapshots. Publishing updated labels and QC reuses the existing media version. The commit pins all three versions, normalization SHA-256, provenance and the visual history used for QC. The loader stages requested media files in `WAM_MEDIA_CACHE` (set this to node-local NVMe) and seeks to the requested presentation timestamps. The node cache evicts least-recently-used videos to fit `WAM_MEDIA_CACHE_BYTES` (64 GiB by default), allowing one larger source file while in use. The observation, future and keyframe share one crop per training window.
+
+Human-1M episodes use the latest available retargeted root and joint pose at each control tick. Joint and root velocities use backward differences on the source capture clock. The previous action is the preceding tick’s retargeted body target in the 29D controller convention. Episode metadata identifies the source of each proxy. A missing previous target, invalid derivatives, stale captures and invalid reference targets have explicit QC masks. The frozen robot SONIC encoder supplies the action labels for these retargeted demonstrations.
+
+Convert an admitted retarget manifest and its verified language index directly to a pretraining snapshot:
+
+```bash
+python -m tiangong_rehearsal.wam.datasets.lance_store \
+  --config configs/wam/stage1_pretrain.yaml --retarget-manifest "$RETARGET/training.json" \
+  --annotations "$ANNOTATIONS" --stats "$NORM_STATS" --out "$LANCE_DIR"
+```
+
+Pass the emitted `manifest`, `manifest_sha256`, `norm_stats` and `norm_stats_sha256` as `data.*` overrides to the trainer or latent-cache CLI. Set `data.mixture` to the modalities in the snapshot (for a Human-1M-only run use `{human_ego: 1.0, robot: 0.0, smpl: 0.0}`). Add `--catalog` to include measured robot or other compressed-media episodes in the same snapshot. Each catalog entry identifies its sensor safetensors file and SHA-256, ordered video paths (null for a missing camera), modality, split, source, task and occurrences. The sensor file provides per-camera int64 `image_pts` aligned with `image_ns`. Use the immutable commit filename for reproducible training. One native Reason1 embedding is shared by all cached windows with the same instruction.
 
 ---
 
 ## 6. Hyperparameters & Staged Training Plan
 
-### 6.1 Network & Optimizer Defaults (`configs/wam/base_turbo.yaml`)
+### 6.1 Network & Optimizer Defaults (`configs/wam/base_groot2.yaml`)
 - **DiT Backbone**:
-  - `pretrained_1_3b`: `Wan2.1-1.3B` DiT weights (`hidden_size=1536`, `num_layers=30`, `num_heads=12`, `ffn_dim=8960`), adapting input/output patch projections for `Wan 2.2` latent channels (`C_vae = 48` in Wan 2.2 TI2V VAE, patch `2x2` -> `192D -> 1536D`).
+  - The production `cosmos_predict2_5` model uses 28 blocks, width 2048, 16 heads, MLP width 8192, and the native EMA text projection from 100352 to 1024. Its patch input includes 16 video channels, the conditioning indicator and the spatial padding mask. All native parameter names and shapes must load strictly.
+  - Legacy `pretrained_1_3b` is available through `base_turbo.yaml` for existing Wan2.2/Reason2 runs.
   - `tiny_150m` (CI / Smoke / Fast Ablation): `hidden_size=512`, `num_layers=8`, `num_heads=8`, `ffn_dim=2048`.
 - **Training Hyperparameters**:
   - Precision: `bf16` mixed precision (`fp32` master weights + `fp32` rotation/FSQ guards), activation checkpointing enabled on DiT blocks for `>= 1.3B`.
@@ -247,12 +262,12 @@ Given an episode annotated by `wam/annotations.py` with T1 global instruction `t
 ### 7.1 Two Explicit Inference Entrypoints on `WAMPredictor`
 1. `predict_policy(obs: WAMObservationBatch, num_steps: int = 2, decode_keyframe_rgb: bool = False) -> PolicyOutput`:
    - Runs **only** `Groups {0, 1, 2}` (`Obs -> Keyframe/Progress -> 50-step SONIC Action Trunk`).
-   - Default `num_steps = 2` Euler steps (`sigma: 1.0 -> 0.5 -> 0.0`), caches Group 0 `Obs` self-attention K/V and `Cosmos-Reason2` text cross-attention K/V on step 0 and reuses them on step 1!
+   - Default `num_steps = 2` Euler steps (`sigma: 1.0 -> 0.5 -> 0.0`), caches Group 0 `Obs` self-attention K/V and Cosmos text cross-attention K/V on step 0 and reuses them on step 1!
    - Applies `SonicBridge.to_s0_packet()` -> outputs `SonicActionPacket(body_fsq=[B, 50, 64], head_hand_fsq=[B, 50, 40], head_hand_cmd_rad=[B, 50, 14], subtask_progress, episode_progress, subtask_done, task_done)`.
-   - When `decode_keyframe_rgb=True` (e.g., at subtask transitions or debug monitor), decodes `kf_vis_latent` via `Wan 2.2 VAE.decode` into the predicted `224x320` subtask keyframe image.
+   - When `decode_keyframe_rgb=True` (e.g., at subtask transitions or debug monitor), decodes `kf_vis_latent` via `Wan 2.1 VAE.decode` into the predicted `224x320` subtask keyframe image.
 2. `predict_world(obs: WAMObservationBatch, sonic_action_trunk: torch.Tensor, num_steps: int = 4) -> WorldRolloutOutput`:
    - Takes current image(s) + proprio + **any** `50`-step SONIC action trunk (`[B, 50, 104]` or `[B, 50, 78]`), sets Group 2 to clean conditioning ($\sigma_{\text{act}} = 0$), and denoises Group 3 (`Future Video Latents + Future Robot/SMPL Motion`).
-   - Decodes `fut_vis_latent` via `Wan 2.2 VAE.decode` -> `[B, V, 8, 3, 224, 320]` pixel-level future world video + `50`-step 3D robot/SMPL motion trajectory.
+   - Decodes `fut_vis_latent` via `Wan 2.1 VAE.decode` -> `[B, V, 8, 3, 224, 320]` pixel-level future world video + `50`-step 3D robot/SMPL motion trajectory.
 
 ### 7.2 Asynchronous `1–2 Hz` S1 <-> Synchronous `50 Hz` S0 Execution Loop
 - **`RealTimeChunkBuffer` (`wam/inference/rtc_buffer.py`)**:
@@ -306,19 +321,22 @@ src/tiangong_rehearsal/
     ├── tokenizers/
     │   ├── __init__.py
     │   ├── base.py                # VideoTokenizer, LanguageEncoder, SonicBridge Protocols
-    │   ├── video_wan.py           # Frozen Wan 2.2 VAE wrapper (causal 1+4k & single-frame kf)
+    │   ├── video_wan.py           # Frozen Wan 2.1/2.2 VAE wrapper (causal 1+4k & single-frame kf)
     │   ├── video_patch_debug.py   # Lightweight invertible patch codec ONLY for fast CPU unit tests
-    │   ├── language_vlm.py        # Frozen Cosmos-Reason2-2B encoder + SHA-256 embedding cache
+    │   ├── language_vlm.py        # Frozen Cosmos language encoder + SHA-256 embedding cache
     │   └── sonic_bridge.py        # Carry-safe 64D+14D <-> 104D SONIC S0 packet bridge
     ├── datasets/
     │   ├── __init__.py
     │   ├── manifest.py            # Snapshot SHA-256 verification, norm stats, window QC index
     │   ├── subtask_keyframe.py    # Pure functions binding t_0 -> active subtask k end (b_k - 1) & progress
-    │   ├── cache_latents.py       # Distributed CLI pre-computing Wan2.2 + Reason2 + SONIC latents
+    │   ├── lance_store.py         # Versioned compressed sources and PTS window reader
+    │   ├── retarget.py            # Causal Human-1M state and previous-target conversion
+    │   ├── cache_latents.py       # Distributed CLI pre-computing Wan + Cosmos language + SONIC latents
     │   └── episode_dataset.py     # Causal camera and 50 Hz control slicer, mixture sampler, DataLoader cursor
     ├── models/
     │   ├── __init__.py
     │   ├── attention_mask.py      # 4-group causal block mask [Obs -> KF -> Act -> World]
+    │   ├── dit_cosmos.py          # Native Cosmos-Predict2.5 base projections and blocks
     │   ├── dit_backbone.py        # MultiStreamDiT (Wan2.1-1.3B pretrained loader + tiny_150m builder)
     │   ├── heads.py               # StateEncoder, KeyframeHead, ActionHead, MotionDecodeHead, ProgressHead
     │   └── wam_model.py           # Top-level WAMModel unifying train forward & cached step forward
@@ -373,7 +391,7 @@ tests/wam/
 - **Acceptance Gate (`pytest tests/wam/test_contracts_and_causality.py tests/wam/test_subtask_keyframe_binding.py`)**:
   1. **Zero Future Leakage Test**: Construct a multi-subtask episode; compute `batch_A = dataset[idx]` at anchor $t_0$. Corrupt all raw RGB frames, joint angles, and timestamps strictly after $t_0$ with `NaN` / random noise in a copy; assert `batch_B.obs` equals `batch_A.obs` **bit-for-bit** (`torch.equal`).
   2. **3-Subtask Transition Test**: On an episode with 3 contiguous subtasks `[0.0..1.2s), [1.2..2.8s), [2.8..4.0s)`, sweep $t_0$ across all three intervals and assert `t_kf` switches cleanly `b_1-1 -> b_2-1 -> b_3-1`, `p_sub` resets `0->1` per subtask, `p_ep` grows monotonically `0->1`, and `done_ep == 1` only near `4.0s`.
-  3. **Wan 2.2 Shape & Causal Check**: Verify `13`-frame clip (`5` obs + `8` fut) encodes so the first `2` latent frames match `encode(5_obs_frames)` (`max_abs_diff < 1e-4`), confirming zero future visual leakage inside the causal Video VAE.
+  3. **Wan VAE Shape & Causal Check**: Verify `13`-frame clip (`5` obs + `8` fut) encodes so the first `2` latent frames match `encode(5_obs_frames)` (`max_abs_diff < 1e-4`), confirming zero future visual leakage inside the causal Video VAE.
 
 ### Phase 3: Multi-Stream WAM DiT, Keyframe/World Decoders & Losses
 - **Deliverables**: `wam/models/`, `wam/losses/`, `wam/inference/predictor.py`.

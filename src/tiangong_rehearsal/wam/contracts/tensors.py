@@ -59,7 +59,7 @@ class WAMObservationBatch(TensorBatch):
             tensor(
                 "vis_latent",
                 self.vis_latent,
-                (b, v, 2, c.latent_channels, g.height // 16, g.width // 16),
+                (b, v, 2, c.latent_channels, g.height // c.spatial_stride, g.width // c.spatial_stride),
                 torch.bfloat16,
             )
         tensor("proprio", self.proprio, (b, 10, proprio_dim(29, True)), torch.float32)
@@ -113,7 +113,7 @@ class WAMSupervisionBatch(TensorBatch):
             tensor(
                 name,
                 getattr(self, name),
-                (b, v, steps, c.latent_channels, g.height // 16, g.width // 16),
+                (b, v, steps, c.latent_channels, g.height // c.spatial_stride, g.width // c.spatial_stride),
                 torch.bfloat16,
             )
         for name, shape in (

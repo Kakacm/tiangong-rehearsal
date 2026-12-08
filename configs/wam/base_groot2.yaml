@@ -1,0 +1,15 @@
+base_config: base_turbo.yaml
+codec:
+  video: wan21
+  latent_channels: 16
+  vae_path: Wan-AI/Wan2.1-T2V-1.3B-Diffusers@0fad780a534b6463e45facd96134c9f345acfa5b
+  language_path: nvidia/Cosmos-Reason1-7B@375e24000b24baed78f4618d3dd779e47cd96323
+  language_dim: 100352
+model:
+  init: cosmos_predict2_5
+  pretrained_path: nvidia/Cosmos-Predict2.5-2B@85f8ae7bfe8f5525c8d103429524dcf12f98bf7b
+  pretrained_text_dim: 1024
+  hidden_size: 2048
+  layers: 28
+  heads: 16
+  ffn_dim: 8192

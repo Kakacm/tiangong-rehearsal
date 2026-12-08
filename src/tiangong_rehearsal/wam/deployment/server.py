@@ -56,8 +56,8 @@ class WAMServer:
         bound.verify(actual)
         if bound.action_horizon != 50 or predictor.model.cfg.grid.horizon != 50:
             raise ContractMismatchError("S0 deployment requires the 50-step trained horizon")
-        if predictor.model.cfg.codec.video != "wan":
-            raise ContractMismatchError("The deployable video codec is Wan 2.2")
+        if predictor.model.cfg.codec.video not in ("wan", "wan21"):
+            raise ContractMismatchError("Deployment requires the trained Wan video codec")
         self.predictor, self.contract = predictor, bound
 
     @classmethod
