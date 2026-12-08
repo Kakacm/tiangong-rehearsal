@@ -46,7 +46,7 @@ class TrackingTask:
         self.device = env.device
         self.tokenizer = None
         self.tokenizer_sha = None
-        if cfg.action.head_hand == "decoder" or cfg.observations.head_hand_conditioning:
+        if cfg.action.head_hand == "decoder":
             from ..models.head_hand import load_tokenizer
             path = cfg.action.head_hand_checkpoint
             self.tokenizer_sha = sha(path)
@@ -147,6 +147,15 @@ class TrackingTask:
         if self.cfg.action.head_hand == "decoder":
             return self.action.command(action, offset, head_hand_commands=window["head_hand_commands"])
         target = bank.arr["q"][next_frame] if self.needs_reference else None
+        if target is not None and self.cfg.action.neck_preview_steps:
+            preview = next_frame + self.cfg.action.neck_preview_steps
+            preview = (
+                torch.minimum(preview, bank.end_for_frame[next_frame])
+                if hasattr(bank, "end_for_frame")
+                else preview.clamp_max(len(bank.arr["q"]) - 1)
+            )
+            target = target.clone()
+            target[..., 29:31] = bank.arr["q"][preview, 29:31]
         return self.command(action, offset, target, hand)
 
     def read(self):

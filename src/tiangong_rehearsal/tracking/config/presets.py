@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass, field, replace
 
-from ... import paths
 from ..mdp import rewards as r
 from .curriculum import CurriculumCfg, Schedule
 from .run import AlgoCfg, EvalCfg, RunConfig
@@ -133,8 +132,7 @@ class BodyV4(BodyV3):
 
 @dataclass(eq=False)
 class BodyV5(BodyV4):
-    action: ActionCfg = field(default_factory=lambda: ActionCfg(
-        "body", "decoder", str(paths.DATA / "tracking/head_hand/tokenizer_v1/head_hand.pt")))
+    action: ActionCfg = field(default_factory=lambda: ActionCfg("body", neck_preview_steps=2))
     observations: ObservationCfg = field(default_factory=lambda: ObservationCfg(True, 1.5, head_hand_conditioning=True))
     curriculum: CurriculumCfg = field(default_factory=lambda: CurriculumCfg(
         drift_limit=Schedule(1.0, 0.5, 0, 3000, "cosine"), push_scale=Schedule(0.5, 1, 0, 3000), relative=True))

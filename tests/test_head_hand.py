@@ -142,14 +142,15 @@ def test_measured_lag_and_counterfactual_identity():
 
 def test_v5_history_and_zero_padded_body_policy():
     from tiangong_rehearsal.tracking.models.sonic import BodySonic
-    from tiangong_rehearsal.tracking.runners.checkpoints import pad_body_controller
+    from tiangong_rehearsal.tracking.runners.checkpoints import pad_body_controller, strip_head_hand_tokens
     from tiangong_rehearsal.tracking.tasks.state import proprio, state
 
     torch.manual_seed(447)
     base = BodySonic(quantized=True, small=True)
     model = BodySonic(quantized=True, small=True, head_hand_conditioning=True)
     layer = model.control.module[0]
-    assert model.action_dim == 29 and model.proprio_dim == 121 and layer.in_features == 1314
+    assert model.action_dim == 29 and model.proprio_dim == 121 and model.head_hand_token_dim == 0
+    assert layer.in_features == 1274
     assert torch.count_nonzero(layer.weight[:, model.base_inputs:]) == 0
     original = base.state_dict()
     padded = pad_body_controller(original, layer.in_features)
@@ -167,15 +168,31 @@ def test_v5_history_and_zero_padded_body_policy():
     assert torch.equal(history[..., :93], v3)
     assert torch.equal(history[..., 93:107], q[..., 29:]-neutral[29:])
     assert torch.equal(history[..., 107:], .1*v[..., 29:])
-    hh = torch.randn(8,40,requires_grad=True)
-    ref = dict(q=q, qd=v, root_R=R, head_hand_tokens=hh)
+    ref = dict(q=q, qd=v, root_R=R)
     expected = base.actor(ref, R[:,0], v3, None)
     output = model.actor(ref, R[:,0], history, None)
     torch.testing.assert_close(output, expected, rtol=0, atol=1e-6)
     output.square().mean().backward()
-    assert hh.grad is None
-    assert layer.weight.grad[:, model.base_inputs:model.base_inputs+40].abs().sum() > 0
-    assert layer.weight.grad[:, model.base_inputs+40:].abs().sum() > 0
+    assert layer.weight.grad[:, model.base_inputs:].abs().sum() > 0
+
+    legacy = BodySonic(quantized=True, small=True, head_hand_conditioning=True, head_hand_tokens=True)
+    nn_gen = torch.Generator().manual_seed(99)
+    with torch.no_grad():
+        legacy.control.module[0].weight.normal_(generator=nn_gen)
+    direct = BodySonic(quantized=True, small=True, head_hand_conditioning=True)
+    direct.load_state_dict(legacy.state_dict())
+    assert torch.equal(
+        direct.control.module[0].weight,
+        strip_head_hand_tokens(legacy.state_dict(), direct.base_inputs, 40)["control.module.0.weight"],
+    )
+    zero_tokens = dict(ref, head_hand_tokens=torch.zeros(8, 40))
+    with torch.no_grad():
+        torch.testing.assert_close(
+            direct.actor(ref, R[:, 0], history, None),
+            legacy.actor(zero_tokens, R[:, 0], history, None),
+            rtol=0,
+            atol=1e-5,
+        )
 
 
 def test_v5_body_fsq_matches_codes_and_retains_the_saturated_gradient():
@@ -198,15 +215,41 @@ def test_v5_body_fsq_matches_codes_and_retains_the_saturated_gradient():
 
 
 def test_v5_from_scratch_and_relative_preset_round_trip():
+    from types import SimpleNamespace
+    from fixtures.make_reward_golden import cpu_env
     from tiangong_rehearsal.tracking.config.load import load_run_config, run_config_dict
     from tiangong_rehearsal.tracking.config.presets import BodyV3, run_preset
     from tiangong_rehearsal.tracking.mdp.curriculum import Curriculum
     from tiangong_rehearsal.tracking.mdp.manager import RewardManager
+    from tiangong_rehearsal.tracking.models.sonic import policy_from_config
+    from tiangong_rehearsal.tracking.tasks.tiangong import TrackingTask
 
     cfg = run_preset("body_v5")
     assert load_run_config(run_config_dict(cfg)) == cfg
-    assert cfg.algo.warm_start is None and cfg.task.action.head_hand == "decoder"
+    assert cfg.algo.warm_start is None
+    assert cfg.task.action.head_hand == "reference" and cfg.task.action.head_hand_checkpoint is None
+    assert cfg.task.action.neck_preview_steps == 2
     assert cfg.task.observations.head_hand_conditioning and cfg.task.rewards == BodyV3().rewards
+    policy = policy_from_config(cfg)
+    assert policy.control.module[0].in_features == 1274 and policy.head_hand_token_dim == 0
+
+    env = cpu_env()
+    env.lo = torch.full((43,), -20.0)
+    env.hi = torch.full((43,), 20.0)
+    task = TrackingTask(env, cfg.task)
+    assert task.tokenizer is None and task.tokenizer_sha is None
+    ends = torch.tensor([3, 9])
+    bank = SimpleNamespace(
+        arr={"q": torch.arange(12.0)[:, None].expand(-1, 43)},
+        end_for_frame=torch.repeat_interleave(ends, torch.tensor([6, 6])),
+    )
+    a = torch.zeros(2, 29, requires_grad=True)
+    cmd = task.drive_command(a, 0.0, bank, torch.tensor([2, 6]), None, None)
+    assert cmd[:, 29].tolist() == [3.0, 8.0] and cmd[:, 30].tolist() == [3.0, 8.0]
+    for j in range(31, 43):
+        assert cmd[:, j].tolist() == [2.0, 6.0]
+    assert torch.autograd.grad(cmd[:, :29].sum(), a)[0].abs().sum() > 0
+
     manager = RewardManager(cfg.task)
     for start in (0, 2000):
         curriculum = Curriculum(manager, start)

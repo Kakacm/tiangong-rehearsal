@@ -50,6 +50,16 @@ def pad_body_controller(state, new_inputs):
     return state | {key: torch.nn.functional.pad(old, (0, new_inputs - old.shape[1]))}
 
 
+def strip_head_hand_tokens(state, base_inputs, token_dim):
+    """Drop retired head/hand token columns while keeping body and measured servo history weights."""
+    key = "control.module.0.weight"
+    old = state[key]
+    if old.ndim != 2 or old.shape[1] <= base_inputs + token_dim:
+        raise ValueError("Expected a token-conditioned body controller")
+    trimmed = torch.cat((old[:, :base_inputs], old[:, base_inputs + token_dim :]), dim=1)
+    return state | {key: trimmed}
+
+
 def load_warm_start(config, index_digest):
     if config.algo.warm_start is None:
         if config.algo.warm_start_sha256:
@@ -69,19 +79,33 @@ def load_warm_start(config, index_digest):
     if config.task.action.mode == "passthrough" and saved.algo.context_dim != config.algo.context_dim:
         raise ValueError("Warm-start context_dim differs; a full controller must use its saved token layout")
     conditioned = config.task.observations.head_hand_conditioning
-    if saved.task.observations.head_hand_conditioning and not conditioned:
+    saved_conditioned = saved.task.observations.head_hand_conditioning
+    if saved_conditioned and not conditioned:
         raise ValueError("Cannot discard learned head/hand inputs on warm start")
-    if conditioned and not saved.task.observations.head_hand_conditioning:
+    if config.task.action.mode == "body":
         from ..models.sonic import BODY, BODY_PROPRIO, HEAD_HAND_TOKEN_DIM, HISTORY, SLOT_DIM, TOKEN_SLOTS
         from ..tasks.state import proprio_dim
 
         key = "control.module.0.weight"
-        old_inputs = TOKEN_SLOTS*SLOT_DIM + HISTORY*BODY_PROPRIO
+        base_inputs = TOKEN_SLOTS * SLOT_DIM + HISTORY * BODY_PROPRIO
+        saved_tokens = saved_conditioned and saved.task.action.head_hand == "decoder"
+        target_tokens = conditioned and config.task.action.head_hand == "decoder"
+        old_inputs = TOKEN_SLOTS * SLOT_DIM + HISTORY * proprio_dim(BODY, saved_conditioned) + (
+            HEAD_HAND_TOKEN_DIM if saved_tokens else 0
+        )
+        new_inputs = TOKEN_SLOTS * SLOT_DIM + HISTORY * proprio_dim(BODY, conditioned) + (
+            HEAD_HAND_TOKEN_DIM if target_tokens else 0
+        )
         if weights["policy"][key].shape[1] != old_inputs:
             raise ValueError("Parent body controller input width differs from its configuration")
-        new_inputs = TOKEN_SLOTS*SLOT_DIM + HISTORY*proprio_dim(BODY, True) + HEAD_HAND_TOKEN_DIM
-        weights["policy"] = pad_body_controller(weights["policy"], new_inputs)
-        receipt["zero_padded_controller_columns"] = new_inputs - old_inputs
+        if conditioned and not saved_conditioned:
+            weights["policy"] = pad_body_controller(weights["policy"], new_inputs)
+            receipt["zero_padded_controller_columns"] = new_inputs - old_inputs
+        elif saved_tokens and not target_tokens:
+            weights["policy"] = strip_head_hand_tokens(weights["policy"], base_inputs, HEAD_HAND_TOKEN_DIM)
+            receipt["stripped_head_hand_token_columns"] = HEAD_HAND_TOKEN_DIM
+        elif target_tokens and not saved_tokens:
+            raise ValueError("Cannot add head/hand token columns on warm start from a direct-control body run")
     if parent["index_sha256"] != index_digest:
         raise ValueError("Warm-start reference index differs")
     return weights, parent, receipt

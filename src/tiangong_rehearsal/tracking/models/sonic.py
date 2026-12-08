@@ -203,11 +203,13 @@ class BodySonic(TokenPolicy):
     proprio_dim = BODY_PROPRIO
     encoders = ("robot",)
 
-    def __init__(self, quantized=False, small=False, head_hand_conditioning=False):
+    def __init__(self, quantized=False, small=False, head_hand_conditioning=False, head_hand_tokens=False):
         super().__init__()
+        if head_hand_tokens and not head_hand_conditioning:
+            raise ValueError("Head/hand tokens require head/hand proprioceptive conditioning")
         self.head_hand_conditioning = head_hand_conditioning
         self.proprio_dim = proprio_dim(BODY, head_hand_conditioning)
-        self.head_hand_token_dim = HEAD_HAND_TOKEN_DIM if head_hand_conditioning else 0
+        self.head_hand_token_dim = HEAD_HAND_TOKEN_DIM if head_hand_tokens else 0
         encoder, controller = _widths(small)
         self.robot = block(BODY_ROBOT, SLOT_DIM, encoder, time_in=HISTORY, time_out=TOKEN_SLOTS)
         self.base_inputs = self.token_dim + HISTORY * BODY_PROPRIO
@@ -220,6 +222,23 @@ class BodySonic(TokenPolicy):
         self.quantized = quantized
         self.aux_weights = {"recon": AUX["recon"]}
 
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        key = prefix + "control.module.0.weight"
+        weight = state_dict.get(key)
+        target = self.control.module[0].weight
+        if (
+            self.head_hand_conditioning
+            and self.head_hand_token_dim == 0
+            and weight is not None
+            and weight.ndim == 2
+            and weight.shape == (target.shape[0], target.shape[1] + HEAD_HAND_TOKEN_DIM)
+        ):
+            state_dict[key] = torch.cat(
+                (weight[:, : self.base_inputs], weight[:, self.base_inputs + HEAD_HAND_TOKEN_DIM :]),
+                dim=1,
+            )
+        return super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
     def code(self, h):
         if self.head_hand_conditioning and self.quantized and h.requires_grad and torch.is_grad_enabled():
             return _BodyFSQ.apply(h.float(), self.fsq).to(h.dtype)
@@ -229,8 +248,10 @@ class BodySonic(TokenPolicy):
         target = body_features(ref, root_R)
         token = self.code(self.robot(target.contiguous()))
         inputs = [token.flatten(-2), history[..., :BODY_PROPRIO].flatten(-2)]
+        if self.head_hand_token_dim:
+            inputs.append(ref["head_hand_tokens"].detach())
         if self.head_hand_conditioning:
-            inputs.extend((ref["head_hand_tokens"].detach(), history[..., BODY_PROPRIO:].flatten(-2)))
+            inputs.append(history[..., BODY_PROPRIO:].flatten(-2))
         action = self.control(torch.cat(inputs, -1))
         losses = {}
         if auxiliary:
@@ -239,9 +260,18 @@ class BodySonic(TokenPolicy):
         return action, None, losses
 
 
-def build_policy(mode, quantized, small, hand_weight=100.0, hand_geometry="landmarks", context_dim=16, head_hand_conditioning=False):
+def build_policy(
+    mode,
+    quantized,
+    small,
+    hand_weight=100.0,
+    hand_geometry="landmarks",
+    context_dim=16,
+    head_hand_conditioning=False,
+    head_hand_tokens=False,
+):
     if mode == "body":
-        return BodySonic(quantized, small, head_hand_conditioning)
+        return BodySonic(quantized, small, head_hand_conditioning, head_hand_tokens)
     if mode == "passthrough":
         return PassthroughSonic(quantized, small, hand_weight, hand_geometry, context_dim)
     raise ValueError(f"Unsupported action mode {mode!r}")
@@ -250,7 +280,14 @@ def build_policy(mode, quantized, small, hand_weight=100.0, hand_geometry="landm
 def policy_from_config(config):
     """Resolve saved and current run settings through the same checkpoint-compatible factory."""
     cfg = load_run_config(config)
+    conditioned = cfg.task.observations.head_hand_conditioning
     return build_policy(
-        cfg.task.action.mode, cfg.algo.fsq, not cfg.algo.full_width, cfg.algo.hand_weight, cfg.algo.hand_geometry, cfg.algo.context_dim,
-        cfg.task.observations.head_hand_conditioning,
+        cfg.task.action.mode,
+        cfg.algo.fsq,
+        not cfg.algo.full_width,
+        cfg.algo.hand_weight,
+        cfg.algo.hand_geometry,
+        cfg.algo.context_dim,
+        conditioned,
+        head_hand_tokens=conditioned and cfg.task.action.head_hand == "decoder",
     )
