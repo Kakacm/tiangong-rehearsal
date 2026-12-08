@@ -23,19 +23,31 @@ class DeployContract:
     control_hz: int = 50
     action_horizon: int = 50
     dt_ns: int = 20_000_000
+    unified_sonic_checkpoint_sha256: str | None = None
 
     def __post_init__(self):
-        if (self.schema_version, self.control_hz, self.dt_ns) != (1, 50, 20_000_000) or self.action_horizon not in (50,80):
+        if (self.schema_version, self.control_hz, self.dt_ns) != (1, 50, 20_000_000) or self.action_horizon not in (
+            50,
+            80,
+        ):
             raise ContractMismatchError("Unsupported deployment schema or control clock")
         if tuple(self.drive_names) != control_joints():
             raise ContractMismatchError("Tiangong drive order differs")
         for key, value in asdict(self).items():
+            if key == "unified_sonic_checkpoint_sha256" and value is None:
+                continue
             if key.endswith("_sha256") and not re.fullmatch("[0-9a-f]{64}", value):
                 raise ContractMismatchError(f"Invalid {key}")
 
     @classmethod
-    def from_files(cls, body, head_hand, stats):
-        return cls(sha(body), sha(head_hand), sha(stats), control_joints())
+    def from_files(cls, body, head_hand, stats, unified=None):
+        return cls(
+            sha(body),
+            sha(head_hand),
+            sha(stats),
+            control_joints(),
+            unified_sonic_checkpoint_sha256=sha(unified) if unified else None,
+        )
 
     def verify(self, actual):
         for key, value in asdict(self).items():
@@ -63,4 +75,3 @@ class DeployContract:
                 self.verify(self.read(path))
         finally:
             Path(f.name).unlink()
-

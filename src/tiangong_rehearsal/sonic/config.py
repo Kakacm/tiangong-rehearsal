@@ -25,21 +25,32 @@ class UnifiedSonicConfig:
     teleop_hand_dim: int = 14
     teleop_steps: int = 10
     smpl_decoder: bool = True
-    align: float = 1.
-    cycle: float = 1.
-    recon: float = .01
-    hh: float = 1.
-    smpl_recon: float = .01
+    align: float = 1.0
+    cycle: float = 1.0
+    recon: float = 0.01
+    hh: float = 1.0
+    smpl_recon: float = 0.01
     lr: float = 3e-4
     min_lr: float = 1e-5
     steps: int = 30000
     batch_size: int = 512
+    parallel: str = "ddp"
+    bf16: bool = True
+    beta1: float = 0.9
+    beta2: float = 0.999
+    weight_decay: float = 0.01
+    grad_accum: int = 1
+    ema_decay: float = 0.9995
+    max_norm: float = 1.0
+    seed: int = 43
+    save_every: int = 1000
+    wandb_project: str = ""
+    pairs_sha256: str = ""
     control_lr: float = 3e-5
     paired_window_dir: str = ""
     encoder_lr: float = 1e-4
-    rollout_mixture: dict[str, float] = field(default_factory=lambda: {"robot": .4, "human_ego": .4, "smpl": .2})
+    rollout_mixture: dict[str, float] = field(default_factory=lambda: {"robot": 0.4, "human_ego": 0.4, "smpl": 0.2})
 
 
 def load_sonic_config(path, overrides=()):
     return load_config(UnifiedSonicConfig, path, overrides)
-

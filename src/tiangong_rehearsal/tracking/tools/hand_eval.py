@@ -11,7 +11,7 @@ from ..asset import HAND, sha
 from ..env import TrackingEnv, draw_delays, physics_config
 from ..reference import OUT, atomic_json
 from ..tasks.domain_randomization import DomainRandomization
-from ..models.sonic import policy_from_config
+from ...sonic.supermimic import tracking_policy
 from ..tasks.kinematics import wrist_points
 from ..tasks.reference_bank import pick_records
 from ..tasks.state import history_step, matvec, rot, split
@@ -52,7 +52,7 @@ def replay(task, bank, policy, tiles, seed, direct, continuous=False):
     ix = lanes % k
     branches = len(policy.encoders)
     active_lanes = branches*k
-    human = (lanes >= k) & (lanes < active_lanes)
+    human = (lanes // k) % branches if hasattr(policy, "mixture") else (lanes >= k) & (lanes < active_lanes)
     f = (bank.starts[clip] + offset)[ix]
     end = f + lengths[ix]
     g = torch.Generator(device=dev).manual_seed(seed)
@@ -150,7 +150,7 @@ def run(args):
     args.out.mkdir(parents=True, exist_ok=True)
     per = len(selection) if fixed else args.batch
     with launch_simulation(cfg_sim, {"device":dev}):
-        policy = policy_from_config(cfg).to(dev)
+        policy = tracking_policy(cfg).to(dev)
         evaluated = len(policy.encoders)*per
         n = max(32, evaluated) if fixed else evaluated
         env = TrackingEnv(cfg_sim, n, seed=cfg.algo.seed, servo=cfg.task.servo)
@@ -158,6 +158,8 @@ def run(args):
             raise ValueError("Evaluation asset fingerprint mismatch")
         mode = cfg.task.action.mode
         task = TrackingTask(env, cfg.task)
+        if cfg.algo.unified_config:
+            task.paired_window_dir = policy.net.cfg.paired_window_dir
         bank = task.reference_bank(selection)
         DomainRandomization(env, evaluated, cfg.algo.seed+13)
         policy.load_state_dict(torch.load(ckpt,map_location=dev,weights_only=True)["policy"])

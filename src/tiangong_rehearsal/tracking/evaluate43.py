@@ -201,7 +201,7 @@ def replay(
         if cfg.algo.unified_config:
             task.paired_window_dir = policy.net.cfg.paired_window_dir
         bank = task.reference_bank(spans)
-        DomainRandomization(env, 2 * len(spans), cfg.algo.seed + 13)
+        DomainRandomization(env, len(policy.encoders) * len(spans), cfg.algo.seed + 13)
         results, traces = {}, {}
         phases = (
             [("after", checkpoint_name)]

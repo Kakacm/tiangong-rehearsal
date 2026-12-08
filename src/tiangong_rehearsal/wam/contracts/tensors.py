@@ -1,4 +1,7 @@
-"""Capture times in ns. Robot motion uses q, relative root xyz, root 6D, and both wrists."""
+"""Capture times in ns. Future motion is standardized [q, root xyz, root 6D, wrists].
+Keyframe motion carries [SONIC token, q, root 6D, root xyz, wrists] in radians and metres.
+"""
+
 from dataclasses import dataclass, fields, replace
 import torch
 from torch import Tensor
@@ -15,8 +18,9 @@ def tensor(name, value, shape, dtype):
 
 class TensorBatch:
     def to(self, device):
-        return replace(self, **{f.name: v.to(device) for f in fields(self)
-                               if isinstance(v := getattr(self, f.name), Tensor)})
+        return replace(
+            self, **{f.name: v.to(device) for f in fields(self) if isinstance(v := getattr(self, f.name), Tensor)}
+        )
 
 
 @dataclass
@@ -39,19 +43,23 @@ class WAMObservationBatch(TensorBatch):
         length = self.instruction_emb.shape[1]
         tensor("anchor_ns", self.anchor_ns, (b,), torch.int64)
         tensor("view_mask", self.view_mask, (b, v), torch.bool)
-        for name, n, step in (("image_ns", g.history, g.dt_vis_ms * 1_000_000),
-                              ("proprio_ns", 10, g.dt_ns)):
+        for name, n, step in (("image_ns", g.history, g.dt_vis_ms * 1_000_000), ("proprio_ns", 10, g.dt_ns)):
             ns = getattr(self, name)
             tensor(name, ns, (b, n), torch.int64)
             grid = self.anchor_ns[:, None] + (torch.arange(n, device=ns.device) + 1 - n) * step
-            if (ns > grid).any() or (ns.diff() <= 0).any() or (grid-ns >= step).any():
+            if (ns > grid).any() or (ns.diff() <= 0).any() or (grid - ns >= step).any():
                 raise ValueError(f"Noncausal, reversed, or stale {name}")
         if self.images is None and self.vis_latent is None:
             raise ValueError("Missing visual observations")
         if self.images is not None:
             tensor("images", self.images, (b, v, g.history, 3, g.height, g.width), torch.uint8)
         if self.vis_latent is not None:
-            tensor("vis_latent", self.vis_latent, (b, v, 2, c.latent_channels, g.height//16, g.width//16), torch.bfloat16)
+            tensor(
+                "vis_latent",
+                self.vis_latent,
+                (b, v, 2, c.latent_channels, g.height // 16, g.width // 16),
+                torch.bfloat16,
+            )
         tensor("proprio", self.proprio, (b, 10, proprio_dim(29, True)), torch.float32)
         tensor("instruction_emb", self.instruction_emb, (b, length, c.language_dim), torch.bfloat16)
         tensor("instruction_mask", self.instruction_mask, (b, length), torch.bool)
@@ -89,18 +97,33 @@ class WAMSupervisionBatch(TensorBatch):
         self.obs.validate(cfg)
         g, c = cfg.grid, cfg.codec
         b, v = self.obs.view_mask.shape
-        for name, shape in (("has_subtask", (b,)), ("has_kf_vis", (b,v)), ("has_fut_vis", (b,v)),
-                            ("has_kf_mot", (b,)), ("action_mask", (b,g.horizon)),
-                            ("robot_motion_mask", (b,g.horizon)), ("smpl_motion_mask", (b,g.horizon))):
+        for name, shape in (
+            ("has_subtask", (b,)),
+            ("has_kf_vis", (b, v)),
+            ("has_fut_vis", (b, v)),
+            ("has_kf_mot", (b,)),
+            ("action_mask", (b, g.horizon)),
+            ("robot_motion_mask", (b, g.horizon)),
+            ("smpl_motion_mask", (b, g.horizon)),
+        ):
             tensor(name, getattr(self, name), shape, torch.bool)
-        for name, steps in (("kf_vis_latent", 1), ("fut_vis_latent", g.future_frames//4)):
-            tensor(name, getattr(self,name), (b,v,steps,c.latent_channels,g.height//16,g.width//16), torch.bfloat16)
-        for name, shape in (("progress",(b,2)), ("done",(b,2)), ("kf_mot_target",(b,c.action_dim+58)),
-                            ("action_trunk",(b,g.horizon,c.action_dim)), ("robot_motion",(b,g.horizon,58)),
-                            ("smpl_motion",(b,g.horizon,153))):
-            tensor(name, getattr(self,name), shape, torch.float32)
+        for name, steps in (("kf_vis_latent", 1), ("fut_vis_latent", g.future_frames // 4)):
+            tensor(
+                name,
+                getattr(self, name),
+                (b, v, steps, c.latent_channels, g.height // 16, g.width // 16),
+                torch.bfloat16,
+            )
+        for name, shape in (
+            ("progress", (b, 2)),
+            ("done", (b, 2)),
+            ("kf_mot_target", (b, c.action_dim + 58)),
+            ("action_trunk", (b, g.horizon, c.action_dim)),
+            ("robot_motion", (b, g.horizon, 58)),
+            ("smpl_motion", (b, g.horizon, 153)),
+        ):
+            tensor(name, getattr(self, name), shape, torch.float32)
         if ((self.progress < 0) | (self.progress > 1)).any() or ((self.done != 0) & (self.done != 1)).any():
             raise ValueError("Invalid progress or completion label")
         if (self.action_trunk.abs() > 1.00001).any():
             raise ValueError("Action outside normalized SONIC range")
-

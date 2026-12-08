@@ -104,6 +104,8 @@ def save_checkpoint(path, iteration, physical_steps, policy, critic, dynamics, *
         "critic": critic.state_dict(),
         "dynamics": None if dynamics is None else dynamics.state_dict(),
     }
+    if hasattr(policy, "net") and hasattr(policy.net, "cfg"):
+        payload.update(body_sha256=policy.net.cfg.body_sha256, head_hand_sha256=policy.net.cfg.head_hand_sha256)
     if final:
         payload["log_std"] = None if log_std is None else log_std.detach()
     temporary = path.with_suffix(".tmp")

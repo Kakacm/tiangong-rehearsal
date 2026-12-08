@@ -201,8 +201,8 @@ class TrackingRunner:
             label,
             [
                 (branch, scores[branch]["mean_return"], scores[branch]["mean_survival_s"])
-                for branch in ("robot", "human")
-                if branch in scores
+                for branch, summary in scores.items()
+                if isinstance(summary, dict) and "mean_return" in summary
             ],
             flush=True,
         )

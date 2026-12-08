@@ -1,4 +1,5 @@
 """The wire always carries native body_v5 FSQ codes. WAM can model servo positions smoothly."""
+
 from dataclasses import dataclass
 import torch
 from torch import Tensor, nn
@@ -36,7 +37,7 @@ class SonicBridge(nn.Module):
 
     def radians(self, value):
         lo, hi = self.tokenizer.bounds.unbind(-1)
-        return lo + (hi-lo) * ((value.clamp(-1, 1) + 1) / 2)
+        return lo + (hi - lo) * ((value.clamp(-1, 1) + 1) / 2)
 
     def _command_tokens(self, rad):
         # A held setpoint creates a zero-velocity ten-frame reference at this tick.
@@ -69,11 +70,10 @@ class SonicBridge(nn.Module):
         x = self.convert(trunk)
         with torch.autocast(x.device.type, enabled=False):
             half = FSQ_LEVELS // 2
-            codes = (x * half).round().clamp(-half, half-1) / half
+            codes = (x * half).round().clamp(-half, half - 1) / half
             if self.dim == 78:
                 hh, rad = self._command_tokens(self.radians(x[..., 64:]))
             else:
                 hh = codes[..., 64:]
                 rad, _ = self.tokenizer.decode(hh)
             return SonicActionPacket(codes[..., :64], hh, rad)
-

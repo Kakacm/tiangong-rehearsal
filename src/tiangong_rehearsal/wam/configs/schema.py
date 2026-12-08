@@ -1,5 +1,7 @@
 """Safe, recursively inherited YAML with strict dataclass field and type checking."""
+
 from dataclasses import asdict, dataclass, field, is_dataclass
+import math
 from pathlib import Path
 from typing import get_args, get_origin, get_type_hints
 
@@ -82,9 +84,16 @@ class GridConfig:
     done_ns: int = 100_000_000
 
     def __post_init__(self):
-        if (self.dt_ns != 20_000_000 or self.horizon not in (50, 80) or self.history != 5
-                or self.dt_vis_ms not in (125, 200) or self.future_frames not in (4, 8)
-                or min(self.height, self.width) <= 0 or self.height % 32 or self.width % 32):
+        if (
+            self.dt_ns != 20_000_000
+            or self.horizon not in (50, 80)
+            or self.history != 5
+            or self.dt_vis_ms not in (125, 200)
+            or self.future_frames not in (4, 8)
+            or min(self.height, self.width) <= 0
+            or self.height % 32
+            or self.width % 32
+        ):
             raise ValueError("Invalid WAM control or visual grid")
 
 
@@ -124,20 +133,20 @@ class ModelConfig:
 
 @dataclass
 class LossConfig:
-    act: float = 1.
-    fut_vis: float = .5
-    kf_vis: float = .5
-    kf_mot: float = .5
-    mot: float = .3
-    prog: float = .2
-    fk: float = .05
-    teacher_action: float = .3
+    act: float = 1.0
+    fut_vis: float = 0.5
+    kf_vis: float = 0.5
+    kf_mot: float = 0.5
+    mot: float = 0.3
+    prog: float = 0.2
+    fk: float = 0.05
+    teacher_action: float = 0.3
     distribution: str = "logit_normal"
-    logit_mean: float = 0.
-    logit_std: float = 1.
-    shift: float = 1.
-    cond_sigma: tuple[float, ...] = (0., .0245, .048, .0925)
-    cond_probability: tuple[float, ...] = (.2, .2, .4, .2)
+    logit_mean: float = 0.0
+    logit_std: float = 1.0
+    shift: float = 1.0
+    cond_sigma: tuple[float, ...] = (0.0, 0.0245, 0.048, 0.0925)
+    cond_probability: tuple[float, ...] = (0.2, 0.2, 0.4, 0.2)
 
 
 @dataclass
@@ -146,16 +155,16 @@ class TrainingConfig:
     batch_size: int = 8
     grad_accum: int = 2
     lr: float = 5e-5
-    min_lr_ratio: float = .1
+    min_lr_ratio: float = 0.1
     warmup_steps: int = 1000
-    stable_ratio: float = .75
-    decay_ratio: float = .20
-    weight_decay: float = .01
-    beta1: float = .9
-    beta2: float = .95
+    stable_ratio: float = 0.75
+    decay_ratio: float = 0.20
+    weight_decay: float = 0.01
+    beta1: float = 0.9
+    beta2: float = 0.95
     eps: float = 1e-8
-    ema_decay: float = .9995
-    max_norm: float = 1.
+    ema_decay: float = 0.9995
+    max_norm: float = 1.0
     seed: int = 1234
     bf16: bool = True
     parallel: str = "ddp"
@@ -163,23 +172,26 @@ class TrainingConfig:
     val_every: int = 500
     val_batches: int = 8
     wandb_project: str = ""
-    crop_ratio: float = .95
+    crop_ratio: float = 0.95
 
 
 @dataclass
 class RTCConfig:
+    cuda_graph: bool = True
+    compile_inference: bool = False
     train_prefix: bool = False
     min_ticks: int = 4
     max_ticks: int = 20
-    noise_std: float = .1
+    noise_std: float = 0.1
     latency_ticks: int = 4
     hold_ticks: int = 10
     rpc_timeout_ms: int = 10000
+    warmup_timeout_ms: int = 180000
     replan_ticks: int = 20
-    done_threshold: float = .85
-    progress_threshold: float = .90
+    done_threshold: float = 0.85
+    progress_threshold: float = 0.90
     confirmations: int = 2
-    ema_decay: float = .5
+    ema_decay: float = 0.5
 
 
 @dataclass
@@ -189,7 +201,7 @@ class DataConfig:
     norm_stats: str = ""
     norm_stats_sha256: str = ""
     cache_dir: str = ""
-    mixture: dict[str, float] = field(default_factory=lambda: {"robot": .4, "human_ego": .4, "smpl": .2})
+    mixture: dict[str, float] = field(default_factory=lambda: {"robot": 0.4, "human_ego": 0.4, "smpl": 0.2})
 
 
 @dataclass
@@ -204,6 +216,62 @@ class WAMExperimentConfig:
     sonic_config: str = str(paths.CONFIGS / "sonic/unified_v6_align.yaml")
 
     def __post_init__(self):
+        if self.codec.video not in ("wan", "patch_debug") or self.codec.bridge_mode not in (
+            "carry_safe_continuous",
+            "direct_104d",
+        ):
+            raise ValueError("Unknown video codec or SONIC bridge")
+        if self.codec.latent_channels != {"wan": 48, "patch_debug": 3072}[self.codec.video]:
+            raise ValueError("Codec latent channel count differs from its representation")
+        if (
+            min(
+                self.model.layers,
+                self.model.heads,
+                self.model.hidden_size,
+                self.model.ffn_dim,
+                self.model.state_tokens,
+                self.model.kf_motion_tokens,
+                self.model.max_views,
+                self.codec.language_dim,
+                self.codec.patch,
+            )
+            < 1
+            or self.grid.width % (16 * self.codec.patch)
+            or self.grid.height % (16 * self.codec.patch)
+            or (self.model.hidden_size // self.model.heads) % 2
+        ):
+            raise ValueError("Invalid transformer or patch geometry")
+        if (
+            not 0 <= self.loss.teacher_action <= 1
+            or len(self.loss.cond_sigma) != len(self.loss.cond_probability)
+            or not math.isclose(sum(self.loss.cond_probability), 1.0)
+            or any(p < 0 for p in self.loss.cond_probability)
+            or any(not 0 <= s <= 1 for s in self.loss.cond_sigma)
+            or self.loss.shift <= 0
+        ):
+            raise ValueError("Invalid flow-matching schedule")
+        if (
+            not 0 < self.train.crop_ratio <= 1
+            or self.train.val_every < 1
+            or self.train.save_every < 1
+            or self.train.val_batches < 1
+            or self.train.batch_size < 1
+            or not 0 <= self.train.ema_decay < 1
+            or self.train.warmup_steps < 0
+            or min(self.train.stable_ratio, self.train.decay_ratio) < 0
+            or self.train.stable_ratio + self.train.decay_ratio <= 0
+        ):
+            raise ValueError("Invalid training schedule")
+        if (
+            not 0 <= self.rtc.min_ticks <= self.rtc.max_ticks < self.grid.horizon
+            or not 0 <= self.rtc.latency_ticks < self.rtc.replan_ticks < self.grid.horizon
+            or self.rtc.latency_ticks + self.rtc.replan_ticks > self.grid.horizon
+            or self.rtc.hold_ticks < 1
+            or min(self.rtc.rpc_timeout_ms, self.rtc.warmup_timeout_ms) < 1
+            or self.rtc.confirmations < 1
+            or not 0 <= self.rtc.ema_decay < 1
+        ):
+            raise ValueError("Invalid RTC clock or confirmation schedule")
         if self.codec.action_dim not in (78, 104) or self.model.hidden_size % self.model.heads:
             raise ValueError("Invalid stream dimensions")
         if self.train.grad_accum < 1 or self.train.steps < 1 or self.codec.patch < 1:
@@ -212,4 +280,3 @@ class WAMExperimentConfig:
 
 def load_wam_config(path, overrides=()):
     return load_config(WAMExperimentConfig, path, overrides)
-

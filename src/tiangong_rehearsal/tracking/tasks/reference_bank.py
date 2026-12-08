@@ -46,10 +46,11 @@ def pick_records(index, split_name, per_vendor, seed, min_steps):
 class ReferenceMotionBank:
     """A flat device tensor per field, with explicit valid start/end frames for every span."""
 
+    paired_fields: frozenset[str] = frozenset()
+
     def __init__(self, selection, fk, device, action_mode=DEFAULT_ACTION, reward_max=None, tokenizer=None, paired_window_dir=None):
         self.device = device
         self.tokenizer = tokenizer
-        self.paired_fields = set()
         self.passthrough = ActionCfg(action_mode).mode == "passthrough"
         if reward_max is None:
             reward_max = RewardManager(legacy_task_cfg({"action_mode": action_mode})).reward_max
@@ -84,10 +85,10 @@ class ReferenceMotionBank:
                     names = set(pair.files) - {"timestamp_ns"}
                     if not names or names & arr.keys() or (self.paired_fields and names != self.paired_fields):
                         raise ValueError(f"Incompatible paired sensor channels in {file}")
-                    self.paired_fields = names
+                    self.paired_fields = frozenset(names)
                     for key in names:
                         values = pair[key]
-                        if len(values) != len(clock) or values.dtype != np.float32 or not np.isfinite(values).all():
+                        if values.ndim != 3 or len(values) != len(clock) or values.dtype != np.float32 or not np.isfinite(values).all():
                             raise ValueError(f"Invalid {key} in {file}")
                         arr[key] = values
             for k, x in arr.items():
@@ -144,8 +145,8 @@ class ReferenceMotionBank:
             "root_R": self.arr["root_R"][at],
             "human": self.arr["human"][f],
         }
-        for key in self.paired_fields:
-            ref[key] = self.arr[key][at]
+        for key in getattr(self, "paired_fields", ()):
+            ref[key] = self.arr[key][f]
         if self.tokenizer is not None:
             with torch.no_grad():
                 ref["head_hand_tokens"], ref["head_hand_commands"] = self.tokenizer(ref["q"][..., 29:], ref["qd"][..., 29:])

@@ -22,9 +22,14 @@ class UnifiedSonicPolicy(nn.Module):
         anchor.load_state_dict(payload["policy"], strict=True)
         self.anchor = anchor.eval().requires_grad_(False)
         self.bridge = SonicBridge(load_tokenizer(cfg.head_hand_checkpoint))
-        self.encoders = nn.ModuleDict({m: build_encoder(m, cfg) for m in cfg.modalities})
-        self.smpl_kin = (block(32, 153, cfg.smpl_widths, time_in=2, time_out=10)
-                         if cfg.smpl_decoder and "smpl" in self.encoders else None)
+        self.encoders = nn.ModuleDict(
+            {"robot": self.anchor.robot, **{m: build_encoder(m, cfg) for m in cfg.modalities}}
+        )
+        self.smpl_kin = (
+            block(32, 153, cfg.smpl_widths, time_in=2, time_out=10)
+            if cfg.smpl_decoder and "smpl" in self.encoders
+            else None
+        )
 
     def code(self, h):
         with torch.autocast(h.device.type, enabled=False):
@@ -46,6 +51,8 @@ class UnifiedSonicPolicy(nn.Module):
     def step_controller_50hz(self, packet, history):
         if packet.shape[-1] != 104 or history.shape[-2:] != (10, 121):
             raise ValueError("Expected a native 104D packet and 10 x 121 measured proprio history")
+        if not torch.isfinite(packet).all() or not torch.isfinite(history).all():
+            raise ValueError("Nonfinite S0 wire or measured history")
         return self.anchor.execute(packet[..., :64], packet[..., 64:], history)
 
 
@@ -57,6 +64,9 @@ def build_policy(cfg):
         payload = torch.load(cfg.unified_checkpoint, map_location="cpu", weights_only=True)
         if payload["body_sha256"] != cfg.body_sha256 or payload["head_hand_sha256"] != cfg.head_hand_sha256:
             raise ContractMismatchError("Unified SONIC anchor provenance mismatch")
-        policy.load_state_dict(payload["unified"], strict=True)
+        if "unified" in payload:
+            state = payload["unified"]
+        else:
+            state = {k.removeprefix("net."): v for k, v in payload["policy"].items()}
+        policy.load_state_dict(state, strict=True)
     return policy
-

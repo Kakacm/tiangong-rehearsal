@@ -47,14 +47,14 @@ class ImaginedRollout:
     first_action: Tensor
 
 
-def _sample_start(replay, batch_size, generator, check_grad, paired):
+def _sample_start(replay, batch_size, generator, check_grad, branches):
     times, lanes = replay.sample(batch_size, 1, generator)
     keys = START_FIELDS + tuple(k for k in ("servo_age", "older_commands") if k in replay.arr)
     start = replay.fields(times[0], lanes[0], keys)
-    if check_grad and paired:
+    if check_grad and branches > 1:
         for _ in range(24):
             full = start["end"] - start["f"] >= HORIZON
-            if (full & start["branch"]).any() and (full & ~start["branch"]).any():
+            if all((full & (start["branch"] == i)).any() for i in range(branches)):
                 break
             times, lanes = replay.sample(batch_size, 1, generator)
             start = replay.fields(times[0], lanes[0], keys)
@@ -73,11 +73,10 @@ class ActorCriticPolicyLearner:
         self.lr = lr
         offset_dim = 2 if task.critic_offset else 0
         self.critic = mlp([96 + 43 + 6 + ctx_dim + offset_dim, 256, 192, 1]).to(task.device)
-        self.actor_optimizers = learner_utils.build_optimizers(
-            [policy], lr, betas=(0.9, 0.95), device=task.device
+        self.actor_optimizers = (
+            [policy.actor_optimizer()] if hasattr(policy, "actor_optimizer") else
+            learner_utils.build_optimizers([policy], lr, betas=(0.9, 0.95), device=task.device)
         )
-        if hasattr(policy, "actor_optimizer"):
-            self.actor_optimizers = [policy.actor_optimizer()]
         self.critic_optimizers = learner_utils.build_optimizers([self.critic], lr, device=task.device)
 
     def scale_actor_lr(self, factor):
@@ -214,8 +213,7 @@ class ActorCriticPolicyLearner:
     def update(self, replay, bank, batch_size, generator, check_grad=False):
         self.dynamics.requires_grad_(False)
         self.critic.requires_grad_(False)
-        paired = "human" in self.policy.encoders
-        start = _sample_start(replay, batch_size, generator, check_grad, paired)
+        start = _sample_start(replay, batch_size, generator, check_grad, len(self.policy.encoders))
         rollout = self.imagine(start, bank, generator)
         context = start["context"].expand(HORIZON, -1, -1)
         origin = start["origin_xy"].expand(HORIZON, -1, -1) if self.task.critic_offset else None

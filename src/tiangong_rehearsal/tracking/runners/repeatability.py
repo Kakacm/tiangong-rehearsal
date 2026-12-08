@@ -76,7 +76,9 @@ def repeat_statistics(trials):
     if not trials:
         raise ValueError("At least one complete replay is required")
     result = {}
-    for branch in (b for b in ("robot", "human") if b in trials[0]):
+    for branch, summary in trials[0].items():
+        if not isinstance(summary, dict) or "quality" not in summary:
+            continue
         rows = [trial[branch]["quality"] for trial in trials]
         metrics = {}
         for key in rows[0]:
