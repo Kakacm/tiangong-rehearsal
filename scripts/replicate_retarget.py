@@ -154,6 +154,8 @@ class Replicas:
         names=["batch.json","sources.json","runtime.json","REVISION","solver-identity.json","solver.tar.gz",
                "robot-assets.tar","assignment.json","selection-census.json","selection-by-source.json",
                "export-audit.json","completion.json","training.json","quality.json","S3/index.json","S3/counts.json"]
+        if self.assignment.get("dispatch_schedule") == "dispatch-schedule.json":
+            names.append("dispatch-schedule.json")
         metadata=self.metadata(names)
         checksum=self.local/"checksums.sha256"
         with checksum.with_suffix(".new").open("w") as stream:

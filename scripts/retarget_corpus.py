@@ -95,14 +95,32 @@ def run(args):
         state = out/"control"/args.node
         state.mkdir(parents=True, exist_ok=True)
     target_frames = sum(item["frames"] for item in items.values())
-    lock = (state/(".expanded-pool.lock" if args.replace_driver else ".batch.lock")).open("a")
+    schedule = None
+    lock_name = ".expanded-pool.lock" if args.replace_driver else ".batch.lock"
+    if getattr(args,"schedule",None):
+        document = json.loads(args.schedule.read_bytes())
+        if document["assignment_sha256"] != file_hash(args.assignment):
+            raise ValueError("Dispatch schedule refers to a different ownership assignment")
+        schedule = document["nodes"][args.node]
+        order = schedule["order"]
+        bridge = set(schedule["safe_during_handover"])
+        if len(order) != len(items) or set(order) != items.keys() or not bridge <= items.keys():
+            raise ValueError("Dispatch schedule has missing or foreign sources")
+        lock_name = ".scheduled-" + file_hash(args.schedule)[:16] + ".lock"
+    lock = (state/lock_name).open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     config = dict(inventory_sha256=file_hash(index_file), source_manifest_sha256=index["source_manifest_sha256"],
                   motion_profile=PROFILE, arm_acceleration_rad_s2=args.arm_acceleration_rad_s2,
                   episodes=len(items), source_frames=target_frames, source_hours=target_frames/108000)
     plan = state/"batch.json"
-    if plan.exists() and json.loads(plan.read_bytes()) != config:
-        raise ValueError("Output directory already contains a different inventory or configuration")
+    if plan.exists():
+        previous = json.loads(plan.read_bytes())
+        if previous != config:
+            totals = {"episodes", "source_frames", "source_hours"}
+            if (not schedule or not args.replace_driver or previous != schedule["previous_batch"]
+                    or any(previous.get(k) != config[k] for k in config.keys() - totals)):
+                raise ValueError("Output directory already contains a different inventory or configuration")
+            save(state/("batch-before-" + file_hash(args.schedule)[:16] + ".json"), **previous)
     save(plan, **config)
     os.environ["RETARGET_WORKERS"] = str(args.workers)
     (state/"failures").mkdir(exist_ok=True)
@@ -162,7 +180,7 @@ def run(args):
     context.set_forkserver_preload(["tiangong_rehearsal.retarget.corpus_inputs",
                                     "tiangong_rehearsal.retarget.v01_dataset"])
     with ProcessPoolExecutor(max_workers=args.workers, mp_context=context) as pool:
-        while len(finished) + len(failed) < len(items):
+        while len(finished) + len(failed) < len(items) or handover is not None:
             now = time.monotonic()
             old_slots = handover.slots_in_use() if handover else 0
             draining = handover is not None and not handover.done
@@ -170,6 +188,10 @@ def run(args):
                 for name in items:
                     if name not in active.values():
                         existing(name)
+                if schedule:
+                    # Rebuild the queue in its full priority order once the previous pool has drained.
+                    pending.clear()
+                    queued = set(active.values())
                 handover = None
                 last_scan = 0.
             if (len(ready) < len(items) or len(queued|finished) < len(items)) and now-last_scan >= 20:
@@ -179,10 +201,18 @@ def run(args):
                     ready = {p.stem for p in (inputs/"inputs").glob("*/*.npz")} & items.keys()
                     if len(ready) != len(items):
                         raise ValueError("Input staging marked complete with missing episodes")
-                new = sorted(ready - finished - failed - queued)
+                available = ready - finished - failed - queued
+                if schedule:
+                    if draining:
+                        available &= bridge
+                    new = [s for s in order if s in available]
+                else:
+                    new = sorted(available)
+                    if draining:
+                        new = [s for s in reversed(new) if s > cutoff]
                 if draining:
-                    new = [s for s in reversed(new) if s > cutoff and not (out/"motion"/s).exists()]
-                if not queued and not finished and not draining:
+                    new = [s for s in new if not (out/"motion"/s).exists()]
+                if not schedule and not queued and not finished and not draining:
                     short = sorted(new, key=lambda s: items[s]["frames"])[:args.workers//4]
                     new = list(dict.fromkeys(short + new))
                 queued.update(new)
@@ -251,12 +281,15 @@ if __name__ == "__main__":
     parser.add_argument("--replace-driver", type=int, help="Drain this node's running pool and expand it without interrupting active solves")
     parser.add_argument("--node", help="Process only this node's disjoint assignment")
     parser.add_argument("--assignment", type=Path, help="Complete source-to-node partition")
+    parser.add_argument("--schedule",type=Path,help="Verified handover sources and dispatch order for this partition")
     parser.add_argument("--arm-acceleration-rad-s2", type=float, required=True)
     arguments = parser.parse_args()
     if (arguments.node is None) != (arguments.assignment is None):
         parser.error("--node and --assignment must be supplied together")
     if arguments.replace_driver and not arguments.node:
         parser.error("--replace-driver requires a node assignment")
+    if arguments.schedule and not arguments.node:
+        parser.error("--schedule requires a node assignment")
     if arguments.workers < 1 or not 0 < arguments.arm_acceleration_rad_s2 < float("inf"):
         parser.error("workers and the acceleration limit must be positive")
     run(arguments)
