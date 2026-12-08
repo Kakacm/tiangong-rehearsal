@@ -130,7 +130,7 @@ def export_tracking(engine, out):
         policy={"net." + k: v for k, v in aligned.items()},
         unified=aligned,
         body_sha256=cfg.body_sha256,
-        head_hand_sha256=cfg.head_hand_sha256,
+        action_layout=bare(engine.ema).policy.bridge.layout,
         pairs_sha256=cfg.pairs_sha256,
     )
     out.parent.mkdir(parents=True, exist_ok=True)

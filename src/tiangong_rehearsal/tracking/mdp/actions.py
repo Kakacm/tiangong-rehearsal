@@ -5,6 +5,12 @@ import torch
 from ..asset import HAND, HEAD
 
 
+def direct_head_hand_targets(servo_poses, next_frame, end_frame, neck_preview_steps):
+    """Select the outgoing hand pose and the neck preview on the same 50 Hz trajectory."""
+    neck_frame = (next_frame + neck_preview_steps).clamp_max(end_frame)
+    return torch.cat((servo_poses[neck_frame, :2], servo_poses[next_frame, 2:]), -1)
+
+
 class StandingAction:
     needs_reference = False
 

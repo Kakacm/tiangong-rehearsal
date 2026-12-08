@@ -1,5 +1,6 @@
 from dataclasses import replace
 from itertools import repeat
+from pathlib import Path
 import pytest
 import torch
 
@@ -7,26 +8,39 @@ from tiangong_rehearsal.sonic.train_align import train_align
 from tiangong_rehearsal.tracking.models.sonic import BodySonic
 from tiangong_rehearsal.wam.contracts.deploy_contract import DeployContract, ContractMismatchError
 from tiangong_rehearsal.wam.configs.schema import load_wam_config
-from tiangong_rehearsal.wam.tokenizers.sonic_bridge import SonicBridge
 
 
-def test_real_radix_sweep(s0, device, record_property):
+def test_direct_servo_roundtrip_and_single_frame(s0, device):
+    from tiangong_rehearsal.wam.models.heads import StateEncoder
+
     bridge = s0.bridge
-    lo, hi = bridge.tokenizer.bounds.T
-    expected = lo + (hi - lo) * torch.arange(1024, device=device)[:, None] / 1023
-    q = expected[:, None].expand(-1, 10, -1)
-    body = torch.zeros(1024, 2, 32, device=device)
-    smooth = bridge.from_reference(body, q, torch.zeros_like(q))
+    lo, hi = bridge.bounds.T
+    pose = lo + (hi - lo) * torch.linspace(0, 1, 1031, device=device)[:, None]
+    smooth = bridge.from_reference(torch.zeros(1031, 64, device=device), pose)
     packet = bridge.to_s0_packet(smooth)
-    assert smooth.shape == (1024, 78) and packet.tokens.shape == (1024, 104)
-    decoded = bridge.tokenizer.decode(packet.head_hand_fsq)[0]
-    assert torch.equal(decoded, packet.head_hand_cmd_rad)
-    max_deg = (decoded - expected).abs().rad2deg().max().item()
-    record_property("max_error_deg", max_deg)
-    assert max_deg < 0.2
-    assert (decoded.diff(dim=0) - (hi - lo) / 1023).abs().rad2deg().max() < 0.2
-    direct = SonicBridge(bridge.tokenizer, "direct_104d")
-    assert torch.equal(direct.to_s0_packet(packet.tokens).tokens, packet.tokens)
+    torch.testing.assert_close(packet.head_hand_cmd_rad, pose, atol=3e-7, rtol=0)
+    torch.testing.assert_close(bridge.from_wire(packet.wire), smooth, atol=3e-7, rtol=0)
+    assert packet.wire.shape == (1031, 78)
+    with pytest.raises(ValueError, match="78D"):
+        bridge.to_s0_packet(torch.zeros(1, 104, device=device))
+
+    q = torch.zeros(2, 10, 43, device=device)
+    q[:, 0, 29:] = pose[317]
+    ref = dict(q=q, qd=torch.zeros_like(q), root_R=torch.eye(3, device=device).expand(2, 10, 3, 3))
+    action = s0.encode_reference(ref, ref["root_R"][:, 0])
+    q[:, 1:, 29:] = pose[708]
+    ref["qd"][..., 29:] = 5
+    torch.testing.assert_close(s0.encode_reference(ref, ref["root_R"][:, 0]), action, rtol=0, atol=0)
+    torch.testing.assert_close(bridge.radians(action[:, 64:]), q[:, 0, 29:], atol=3e-7, rtol=0)
+
+    state = StateEncoder(16, 2).to(device)
+    hist = torch.randn(2, 10, 121, device=device)
+    old = hist.clone()
+    old[:, :-1, 93:] += 9
+    assert torch.equal(state(hist), state(old))
+    assert torch.equal(s0.step_controller_50hz(action[:, :64], hist), s0.step_controller_50hz(action[:, :64], old))
+    old[:, -1, 93:] += 9
+    assert not torch.equal(state(hist), state(old))
 
 
 def test_fifty_alignment_steps_and_controller_identity(s0, device, record_property):
@@ -47,8 +61,6 @@ def test_fifty_alignment_steps_and_controller_identity(s0, device, record_proper
     batch["robot"] = s0.anchor.kin(target_code.contiguous()).detach()
     batch.update(
         motion_ok=torch.ones(b, 10, dtype=torch.bool, device=device),
-        hand_visible=torch.ones(b, 2, dtype=torch.bool, device=device),
-        hh_target=project(14)[:, 0],
     )
     cfg = replace(s0.cfg, lr=2e-5, min_lr=1e-5, bf16=False)
     s0.cfg = cfg
@@ -57,15 +69,14 @@ def test_fifty_alignment_steps_and_controller_identity(s0, device, record_proper
         values = [row[name] for row in curve]
         assert values[-1] < values[0]
         assert all(y <= x for x, y in zip(values, values[1:])), (name, values)
-    raw = BodySonic(quantized=True, head_hand_conditioning=True).to(device)
+    raw = BodySonic(quantized=True, head_hand_conditioning=True, current_head_hand_state=True).to(device)
     raw.load_state_dict(torch.load(cfg.body_checkpoint, weights_only=True, map_location=device)["policy"])
     q = project(43)
     rot = torch.eye(3, device=device).expand(b, 10, 3, 3)
     ref = dict(q=q, qd=project(43), root_R=rot)
-    ref["head_hand_tokens"] = s0.bridge.tokenizer(q[..., 29:], ref["qd"][..., 29:])[0]
     history = project(121)
     wire = s0.encode_reference(ref, rot[:, 0])
-    action = s0.step_controller_50hz(wire, history)
+    action = s0.step_controller_50hz(wire[:, :64], history)
     assert action.shape == (b, 29)
     expected = raw.commands(ref, rot[:, 0], history)[0]
     record_property("controller_max_abs_diff", (action - expected).abs().max().item())
@@ -75,10 +86,10 @@ def test_fifty_alignment_steps_and_controller_identity(s0, device, record_proper
 def test_immutable_contract_and_mismatches(s0, tmp_path):
     stats = tmp_path / "stats.json"
     stats.write_text("{}")
-    c = DeployContract.from_files(s0.cfg.body_checkpoint, s0.cfg.head_hand_checkpoint, stats)
+    c = DeployContract.from_files(s0.cfg.body_checkpoint, stats)
     c.write(tmp_path)
     c.verify(DeployContract.read(tmp_path / "deploy_contract.json"))
-    for change in ({"drive_names": c.drive_names[::-1]}, {"dt_ns": 1}, {"head_hand_checkpoint_sha256": "a" * 64}):
+    for change in ({"drive_names": c.drive_names[::-1]}, {"dt_ns": 1}, {"servo_bounds_sha256": "a" * 64}):
         with pytest.raises(ContractMismatchError):
             replace(c, **change).write(tmp_path)
 
@@ -104,7 +115,6 @@ def test_supermimic_mixed_lanes(s0, device):
         qd=torch.randn(b, 10, 43, device=device),
         root_R=torch.eye(3, device=device).expand(b, 10, 3, 3),
     )
-    ref["head_hand_tokens"] = s0.bridge.tokenizer(ref["q"][..., 29:], ref["qd"][..., 29:])[0]
     for name, dim in (("human_ego", 35), ("smpl", 159)):
         ref[name] = torch.randn(b, 10, dim, device=device)
     actions, _, losses = policy.commands(
@@ -138,8 +148,8 @@ def test_sensor_windows_use_their_anchor_yaw_frame():
         hand_visible=torch.ones(2, t, 2, dtype=torch.bool),
     )
     raw["hand_visible"][0, 3, 1] = False
-    body, hand = sensor_features("human_ego", raw)
-    assert body.shape == (2, t, 35) and hand.shape == (2, t, 128)
+    body = sensor_features("human_ego", raw)
+    assert body.shape == (2, t, 35)
     turn = torch.tensor([[0.0, -1.0, 0.0, 2.0], [1.0, 0.0, 0.0, 3.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]])
     moved = raw | {
         "head_world": turn @ root,
@@ -147,15 +157,14 @@ def test_sensor_windows_use_their_anchor_yaw_frame():
         "world_twist": (raw["world_twist"].view(2, t, 2, 3) @ turn[:3, :3].T).flatten(-2),
         "hand_points_world": points @ turn[:3, :3].T + turn[:3, 3],
     }
-    for got, want in zip(sensor_features("human_ego", moved), (body, hand), strict=True):
-        torch.testing.assert_close(got, want)
+    torch.testing.assert_close(sensor_features("human_ego", moved), body)
     smpl = dict(pelvis_world=root, world_twist=raw["world_twist"], joint_rotations=torch.eye(3).repeat(2, t, 24, 1, 1))
-    features, optional = sensor_features("smpl", smpl)
-    assert features.shape == (2, t, 159) and optional is None
+    features = sensor_features("smpl", smpl)
+    assert features.shape == (2, t, 159)
     teleop = dict(
         hmd_world=root, controllers_world=wrists, head_angles=raw["head_angles"], finger_curls=torch.rand(2, t, 12)
     )
-    assert [x.shape[-1] for x in sensor_features("teleop", teleop)] == [39, 14]
+    assert sensor_features("teleop", teleop).shape == (2, t, 39)
 
 
 def test_aligned_ema_exports_for_wam_and_supermimic(s0, tmp_path, device):
@@ -164,7 +173,8 @@ def test_aligned_ema_exports_for_wam_and_supermimic(s0, tmp_path, device):
     from tiangong_rehearsal.sonic.unified_policy import build_policy
     from tiangong_rehearsal.wam.trainer.distributed import Runtime
     from tiangong_rehearsal.tracking.asset import sha
-    from tiangong_rehearsal.tracking.runners.checkpoints import warm_start
+    from tiangong_rehearsal.tracking.config.presets import run_preset
+    from tiangong_rehearsal.tracking.runners.checkpoints import load_warm_start, warm_start
 
     rt = Runtime(device, 0, 1)
     cfg = replace(s0.cfg, batch_size=2, modalities=("human_ego",), rollout_mixture={"robot": 0.5, "human_ego": 0.5})
@@ -179,6 +189,22 @@ def test_aligned_ema_exports_for_wam_and_supermimic(s0, tmp_path, device):
     aligned = build_policy(replace(cfg, unified_checkpoint=str(out), unified_sha256=sha(out)))
     for k, v in run.ema.policy.state_dict().items():
         torch.testing.assert_close(aligned.state_dict()[k], v.cpu(), rtol=0, atol=0)
-    weights, _, receipt = warm_start(out, sha(out))
+    weights, parent, receipt = warm_start(out, sha(out))
     SuperMimicPolicy(aligned).load_state_dict(weights["policy"])
     assert receipt["iteration"] == 20_000 and weights["critic"] and weights["dynamics"]
+
+    run_cfg = run_preset("body_v5")
+    run_cfg.algo.wm_width = 768  # Dynamics width of the pinned 20k body checkpoint.
+    run_cfg.algo.iterations = 30_000
+    run_cfg.algo.warm_start = Path(cfg.body_checkpoint)
+    index_sha = parent["index_sha256"]
+    migrated, _, receipt = load_warm_start(run_cfg, index_sha)
+    assert receipt["stripped_head_hand_token_columns"] == 40
+    assert receipt["stripped_servo_history_columns"] == 9 * 28
+    torch.testing.assert_close(
+        migrated["policy"]["control.module.0.weight"], aligned.anchor.control.module[0].weight.cpu()
+    )
+    run_cfg.algo.unified_config = Path("configs/sonic/unified_v6_align.yaml")
+    run_cfg.algo.warm_start = out
+    weights, _, _ = load_warm_start(run_cfg, index_sha)
+    SuperMimicPolicy(aligned).load_state_dict(weights["policy"])

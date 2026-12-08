@@ -55,11 +55,11 @@ scripts/server_check.sh --gpu 0                                   # 新服务器
 
 ## Unified SONIC 和 Tiangong WAM
 
-S0 使用冻结的 `body_v5` 和头手分词器。S1 在默认的 78 维连续空间生成 50 个控制步，服务器与客户端交换原生 104 维 SONIC 包。训练、离线评估和 Newton 闭环共用预测器的策略与世界解码路径。控制频率为 50 Hz。默认每路相机以 5 Hz 取过去 0.8 秒的 5 帧，最多 4 路。世界模型以 8 Hz 预测未来 1 秒的 8 帧。切换历史采样频率时，须按新配置重建窗口索引和潜变量缓存。[实现规范](docs/wam_sonic_implementation_spec.md)
+S1 每次生成 50 帧，每帧含 64 个身体 FSQ 值和 14 个连续头手关节目标。训练使用归一化角度，服务端传输弧度。S0 每步仅用身体 FSQ 驱动身体控制器，头手直接跟踪预测轨迹。训练、离线评估和 Newton 闭环共用预测器的策略与世界解码路径。控制频率为 50 Hz。默认每路相机以 5 Hz 取过去 0.8 秒的 5 帧，最多 4 路。世界模型以 8 Hz 预测未来 1 秒的 8 帧。切换历史采样频率时，须按新配置重建窗口索引和潜变量缓存。[实现规范](docs/wam_sonic_implementation_spec.md)
 
 ### 数据与权重
 
-使用 tracking 环境运行下列入口。将身体检查点放到 `configs/sonic/unified_v6_align.yaml` 解析出的 `body_checkpoint` 路径，并保留该运行的 `setup.json`。头手权重从 `data/tracking/head_hand/tokenizer_v1/head_hand.pt` 读取。模型路径接受本地目录或已缓存的 Hugging Face 模型标识。Wan 2.2 VAE 也接受原始键名的单文件 safetensors。单文件加载使用官方发布的均值、标准差与网络配置。[Wan 2.2 VAE 配置](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers/blob/main/vae/config.json)
+使用 tracking 环境运行下列入口。将身体检查点放到 `configs/sonic/unified_v6_align.yaml` 解析出的 `body_checkpoint` 路径，并保留该运行的 `setup.json`。头手范围取自机器人关节限位。旧版身体权重可作为热启动，旧 WAM 动作缓存须重建。模型路径接受本地目录或已缓存的 Hugging Face 模型标识。Wan 2.2 VAE 也接受原始键名的单文件 safetensors。单文件加载使用官方发布的均值、标准差与网络配置。[Wan 2.2 VAE 配置](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers/blob/main/vae/config.json)
 
 每个原始 episode 是一个 safetensors 文件。采集端负责标定坐标和记录上一次实际下发的身体动作。每条记录声明来源、训练或验证 split、全局 T1 指令和采集时钟。记录的主要字段如下。
 
@@ -70,7 +70,7 @@ S0 使用冻结的 `body_v5` 和头手分词器。S1 在默认的 78 维连续�
 | `frame_ns`, `motion_ok` | 原始注释帧的 int64 纳秒，控制时间轴上的布尔质检掩码 |
 | `wrists_world`, `robot_motion_ok` | 可选的世界坐标腕点 `[N,2,3]`（米）和机器人运动标签掩码。腕点可由仓库中的 Tiangong FK 计算 |
 | `smpl_pose`, `smpl_ok` | 可选的 fp32 `[N,153]` 和布尔 `[N]`。根平移单位为米，根和 24 个关节的旋转采用连续两列的 6D 表示 |
-| 非机器人 S0 输入 | `human_ego`、`smpl` 或 `teleop` 的逐锚点特征窗 `[N,T,D]` 以及可选 `<modality>_hand`。原始传感器可用 `sensor.*` 字段，由 `sonic.encoders.sensor_features` 计算窗口起点的朝向坐标系 |
+| 非机器人 S0 输入 | `human_ego`、`smpl` 或 `teleop` 的逐锚点特征窗 `[N,T,D]`。原始传感器可用 `sensor.*` 字段，由 `sonic.encoders.sensor_features` 计算窗口起点的朝向坐标系 |
 
 目录 JSON 的 `episodes` 列表包含 `episode_id`、`path`、`split`、`modality`、`task`、`occurrences`。有现成 T1/T2 索引时，可在目录顶层提供 `annotations` 和 `annotations_sha256`，通过 episode ID 接入 `wam.annotations` 的半开区间。归一化 JSON 为 `robot_motion` 和 `smpl_motion` 各保存训练集的 `mean` 与正数 `std` 数组，长度分别为 58 和 153。未来机器人运动按关节、根平移、根旋转、双腕排序并使用训练集统计量。关键帧动作后按关节、根旋转、根平移、双腕排序，保留弧度与米。
 
@@ -88,13 +88,13 @@ python -m tiangong_rehearsal.wam.deployment.server --config experiment.yaml --ch
 
 将索引命令打印的 SHA-256 写入实验配置后再建立缓存。将 `data.cache_dir` 留空可在线编码 RGB 与运动，训练时执行随机 95% 空间裁剪。训练入口的 `--resume` 指向完整的步数目录，沿用原配置与 rank 拓扑。进入 WAM-2 或 WAM-3 时，在新阶段的命令中传入 `--init-from 上一阶段检查点目录` 和新的 `--out`。训练器读取上一阶段的 EMA，并从新阶段的第一个学习率和采样游标开始。可用 `python -m tiangong_rehearsal.wam.evaluation.benchmark --config experiment.yaml --checkpoint runs/wam/step-00001000` 分别测量已编码观测和原始 RGB 的双步策略延迟。部署预热用本次任务的 T1 和相机历史编译固定形状内核，完成后才建立首个 50 步动作段。
 
-离线评估使用 EMA，并报告动作误差、FSQ 命中率、FK 毫米误差、关键帧和未来视频的 PSNR/SSIM，以及完成 F1。
+离线评估使用 EMA，并报告动作误差、身体 FSQ 命中率、头手角度误差、FK 毫米误差、关键帧和未来视频的 PSNR/SSIM，以及完成 F1。
 
-S0-A 使用权重安全加载的配对张量字典。输入包括 `robot [B,10,64]`、活动传感器分支的特征窗、`motion_ok [B,10]`，以及头手监督所需的 `hh_target [B,14]` 和 `hand_visible [B,2]`。S0-B 通过现有 TrackingRunner 的 `--unified-config` 和 `--warm-start` 读取导出的 EMA、critic 和 dynamics。在 SuperMimic 配置中设置 `paired_window_dir`，每个参考段以 `<archive_sha256>-<first_ns>.npz` 提供相同时间轴的 `timestamp_ns` 和逐锚点传感器特征窗。对齐权重用于 WAM 前，须在 SONIC 配置中绑定 `unified_checkpoint` 及其 `unified_sha256`。
+S0-A 使用权重安全加载的配对张量字典。输入包括 `robot [B,10,64]`、活动传感器分支的特征窗、`motion_ok [B,10]`。S0-B 通过现有 TrackingRunner 的 `--unified-config` 和 `--warm-start` 读取导出的 EMA、critic 和 dynamics。在 SuperMimic 配置中设置 `paired_window_dir`，每个参考段以 `<archive_sha256>-<first_ns>.npz` 提供相同时间轴的 `timestamp_ns` 和逐锚点传感器特征窗。对齐权重用于 WAM 前，须在 SONIC 配置中绑定 `unified_checkpoint` 及其 `unified_sha256`。
 
 ```bash
 python -m tiangong_rehearsal.sonic.train_align --config configs/sonic/unified_v6_align.yaml --pairs paired.pt --out runs/s0-align/final.pt
-python -m tiangong_rehearsal.tracking.train --method sm --preset body_v5 --unified-config supermimic.yaml --warm-start runs/s0-align/final.pt --iterations 30000 --out runs/s0-sm
+python -m tiangong_rehearsal.tracking.train --method sm --preset body_v5 --wm-width 768 --unified-config supermimic.yaml --warm-start runs/s0-align/final.pt --iterations 30000 --out runs/s0-sm
 python -m tiangong_rehearsal.wam.evaluation.sim_eval --config experiment.yaml --checkpoint runs/wam/step-00001000 --initial-qpos initial.npy --instruction "Hold the standing pose" --steps 100
 ```
 

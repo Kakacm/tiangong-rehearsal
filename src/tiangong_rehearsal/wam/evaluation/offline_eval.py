@@ -8,7 +8,6 @@ from ..losses.flow_matching import mean_valid
 from ..inference.predictor import WAMPredictor
 from ..datasets.cache_latents import build_dataset
 from ..tokenizers.base import build_video
-from ..tokenizers.sonic_bridge import SonicBridge
 from ...sonic.config import load_sonic_config
 from ...sonic.unified_policy import build_policy
 from ..models.wam_model import WAMModel
@@ -46,7 +45,10 @@ def evaluate_window(predictor, batch, seed=0, fk=None):
     wire = predictor.bridge.to_s0_packet(batch.action_trunk)
     metrics = dict(
         action_l1=mean_valid((policy.action_trunk - batch.action_trunk).abs(), batch.action_mask),
-        fsq_match=mean_valid((policy.packet.tokens == wire.tokens).float(), batch.action_mask),
+        servo_mae_deg=mean_valid(
+            (policy.packet.head_hand_cmd_rad - wire.head_hand_cmd_rad).abs().rad2deg(), batch.action_mask
+        ),
+        fsq_match=mean_valid((policy.packet.body_fsq == wire.body_fsq).float(), batch.action_mask),
     )
     if world.future_robot_motion is not None:
         target = predictor.stats.denormalize("robot_motion", batch.robot_motion)
@@ -108,9 +110,7 @@ def aggregate(records):
 
 def load_predictor(cfg, directory, device, stats):
     scfg = load_sonic_config(cfg.sonic_config)
-    contract = DeployContract.from_files(
-        scfg.body_checkpoint, scfg.head_hand_checkpoint, cfg.data.norm_stats, scfg.unified_checkpoint
-    )
+    contract = DeployContract.from_files(scfg.body_checkpoint, cfg.data.norm_stats, scfg.unified_checkpoint)
     contract = replace(contract, action_horizon=cfg.grid.horizon)
     state = read_checkpoint(directory, contract)
     from ..configs.schema import WAMExperimentConfig, _typed
@@ -123,9 +123,7 @@ def load_predictor(cfg, directory, device, stats):
     model = WAMModel(cfg, load_pretrained=False).to(device)
     model.load_state_dict(state["ema"], strict=True)
     sonic = build_policy(scfg).to(device)
-    return WAMPredictor(
-        model, build_video(cfg.codec, device), SonicBridge(sonic.bridge.tokenizer, cfg.codec.bridge_mode), stats
-    )
+    return WAMPredictor(model, build_video(cfg.codec, device), sonic.bridge, stats)
 
 
 def main():

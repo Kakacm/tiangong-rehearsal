@@ -102,8 +102,9 @@ def closed_loop(cfg, server, sonic, language, initial_qpos, stats_path, steps=10
     dev = next(sonic.parameters()).device
     sim = physics_config(str(dev))
     run_cfg = load_run_config(Path(sonic.cfg.body_checkpoint).with_name("setup.json"))
-    run_cfg.task.action.head_hand_checkpoint = Path(sonic.cfg.head_hand_checkpoint)
-    run_cfg.task.action.head_hand_checkpoint_sha256 = sonic.cfg.head_hand_sha256
+    from ...tracking.config.presets import BodyV5
+
+    run_cfg.task.action = BodyV5().action
     endpoint = "inproc://wam-" + uuid4().hex
     stop, ready = Event(), Event()
     thread = Thread(target=server.serve, args=(endpoint,), kwargs={"stop": stop, "ready": ready})
@@ -161,10 +162,10 @@ def closed_loop(cfg, server, sonic, language, initial_qpos, stats_path, steps=10
                     cmd_series.append(cmd[0].cpu())
                     efforts.append(torque.cpu())
                 obs = history.observation(*language)
-                wire = client.buffer.plan.tokens.cpu()
+                wire = client.buffer.plan.actions.cpu()
                 zero = torch.zeros_like(wire)
                 payload = {k: v for k, v in vars(obs).items() if k != "rtc_prefix"}
-                world = client.rpc("world", observation=payload, prefix_104=zero, action_104=wire)
+                world = client.rpc("world", observation=payload, prefix_wire=zero, action_wire=wire)
                 return ClosedLoopResult(
                     steps,
                     client.replans,

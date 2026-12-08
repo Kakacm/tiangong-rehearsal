@@ -13,7 +13,6 @@ from ..configs.schema import load_wam_config
 from ..datasets.cache_latents import build_dataset
 from ..inference.predictor import WAMPredictor
 from ..models.wam_model import WAMModel
-from ..tokenizers.sonic_bridge import SonicBridge
 from .offline_eval import load_predictor
 
 
@@ -58,7 +57,7 @@ def main():
         predictor = load_predictor(cfg, args.checkpoint, args.device, data.stats)
     else:
         model = WAMModel(cfg).to(args.device)
-        bridge = SonicBridge(data.sonic.bridge.tokenizer, cfg.codec.bridge_mode)
+        bridge = data.sonic.bridge
         predictor = WAMPredictor(model, data.video, bridge, data.stats)
     predictor.prepare_for_serving()
     results = dict(

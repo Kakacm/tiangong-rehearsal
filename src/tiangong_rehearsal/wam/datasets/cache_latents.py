@@ -17,6 +17,7 @@ from ...sonic.unified_policy import build_policy
 from ...tracking.asset import sha
 from ..configs.schema import load_wam_config
 from ..tokenizers.base import build_video, fingerprint, snapshot
+from ..tokenizers.sonic_bridge import SonicBridge
 from ..tokenizers.language_vlm import CosmosLanguageEncoder
 from .episode_dataset import WAMEpisodeDataset, flatten_batch
 from .manifest import open_snapshot, Normalization
@@ -30,17 +31,17 @@ def cache_identity(cfg, sonic):
     if grid["dt_future_vis_ms"] == grid["dt_vis_ms"]:
         del grid["dt_future_vis_ms"]  # Uniform clocks retain the original cache identity.
     return dict(
-        version=2,
+        version=3,
         dataset=cfg.data.manifest_sha256,
         norm=cfg.data.norm_stats_sha256,
         vae=fingerprint(vae_source) if codec.video in ("wan", "wan21") else f"patch_debug/{codec.latent_channels}",
         language=fingerprint(codec.language_path),
         language_layer=codec.language_layer,
         sonic=sonic.body_sha256,
-        head_hand=sonic.head_hand_sha256,
+        servo_bounds=SonicBridge().bounds_sha256,
         unified=sonic.unified_sha256,
         grid=grid,
-        bridge=codec.bridge_mode,
+        bridge=SonicBridge.layout,
         crop_ratio=cfg.train.crop_ratio,
         crop_seed=cfg.train.seed,
     )

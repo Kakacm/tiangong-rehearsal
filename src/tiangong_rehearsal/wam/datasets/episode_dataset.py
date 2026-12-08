@@ -233,7 +233,7 @@ class WAMEpisodeDataset(Dataset):
         qd = s.joint_vel.masked_fill(past_end.to(device)[..., None], 0)
         modality = rec["modality"]
         if modality == "robot" or rec.get("action_source") == "retargeted_robot":
-            wire = self.sonic.encode_reference(dict(q=s.joint_pos, qd=qd, root_R=s.rotation), s.rotation[:, 0])
+            action = self.sonic.encode_reference(dict(q=s.joint_pos, qd=qd, root_R=s.rotation), s.rotation[:, 0])
         else:
             encoder = self.sonic.encoders[modality]
             at = indices[:, : encoder.steps]
@@ -243,22 +243,18 @@ class WAMEpisodeDataset(Dataset):
                 if features.ndim != 3 or features.shape[1] != encoder.steps:
                     raise ValueError(f"{modality} requires per-anchor sensor windows")
                 body = features[rows].to(device)
-                hand = raw.get(modality + "_hand")
-                hand = None if hand is None else hand[rows].to(device)
             else:
                 from ...sonic.encoders import sensor_features
 
-                body, hand = sensor_features(
+                body = sensor_features(
                     modality, {k[7:]: v[at].to(device) for k, v in raw.items() if k.startswith("sensor.")}
                 )
-            wire = self.sonic.encode_modality(modality, body, hand)
-        return self.bridge.convert(wire).cpu()
+            action = self.sonic.encode_modality(modality, body, s.joint_pos[:, 0, 29:])
+        return action.cpu()
 
     @property
     def bridge(self):
-        from ..tokenizers.sonic_bridge import SonicBridge
-
-        return SonicBridge(self.sonic.bridge.tokenizer, self.cfg.codec.bridge_mode)
+        return self.sonic.bridge
 
     def _motion(self, rows, anchor, raw):
         s = split(raw["state"][rows])

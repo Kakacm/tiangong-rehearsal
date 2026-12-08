@@ -54,7 +54,7 @@ def test_action_conditioned_world_and_clean_prefix(episode, device):
 
     action = b.action_trunk
     one = predictor.predict_world(b.obs, action, generator=rng())
-    two = predictor.predict_world(b.obs, episode.bridge.to_s0_packet(-action).tokens, generator=rng())
+    two = predictor.predict_world(b.obs, -action, generator=rng())
     assert (one.future_video_latent - two.future_video_latent).norm() > 0.01
     assert (one.future_robot_motion - two.future_robot_motion).norm() > 0.01
     assert one.future_rgb.shape == (1, 1, 8, 3, 224, 320)
@@ -63,7 +63,7 @@ def test_action_conditioned_world_and_clean_prefix(episode, device):
     obs = replace(b.obs, rtc_prefix=action, rtc_mask=mask)
     policy = predictor.predict_policy(obs, decode_keyframe_rgb=True, generator=rng())
     assert torch.equal(policy.action_trunk[mask], action[mask])
-    assert policy.packet.tokens.shape == (1, 50, 104)
+    assert policy.packet.body_fsq.shape == (1, 50, 64) and policy.packet.head_hand_cmd_rad.shape == (1, 50, 14)
 
 
 def test_noisy_rtc_training_supervises_only_uncommitted_ticks(episode, device):
@@ -120,7 +120,7 @@ def test_compiled_camera_prefix_and_sonic_wire(episode, device, record_property)
     obs = episode[0].obs.to(device)
     raw = replace(obs, vis_latent=None)
     rgb = torch.cat((raw.images, raw.images[:, :, [3, 2, 1, 0, 1, 2, 3, 4]]), 2)
-    lo, hi = predictor.bridge.tokenizer.bounds.T
+    lo, hi = predictor.bridge.bounds.T
     pose = torch.linspace(-1, 1, 1024, device=device)[:, None].expand(-1, 14)
     sweep = torch.cat((torch.zeros(1024, 64, device=device), pose), -1)
     wire = predictor.bridge.to_s0_packet(sweep)
@@ -139,5 +139,5 @@ def test_compiled_camera_prefix_and_sonic_wire(episode, device, record_property)
     assert delta < 0.02
     compiled = predictor.bridge.to_s0_packet(sweep)
     torch.testing.assert_close(compiled.head_hand_cmd_rad, wire.head_hand_cmd_rad, atol=2e-6, rtol=0)
-    assert torch.equal(compiled.tokens, wire.tokens)
+    assert torch.equal(compiled.wire, wire.wire)
     assert (compiled.head_hand_cmd_rad - (lo + (pose + 1) / 2 * (hi - lo))).abs().rad2deg().max() < 0.2

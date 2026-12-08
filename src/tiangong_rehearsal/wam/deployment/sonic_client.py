@@ -10,16 +10,14 @@ import zmq
 from ...tracking.mdp.actions import BodyAction
 from ..contracts.deploy_contract import DeployContract, ContractMismatchError
 from ..inference.rtc_buffer import RealTimeChunkBuffer, WirePlan
-from .server import pack, unpack, peer_contract
+from .server import pack, unpack
 
 
 class SonicClient:
     def __init__(self, cfg, sonic, stats_path, plant, endpoint, *, context=None):
         self.cfg, self.sonic, self.plant, self.endpoint = cfg, sonic, plant, endpoint
         self.device = next(sonic.parameters()).device
-        self.contract = DeployContract.from_files(
-            sonic.cfg.body_checkpoint, sonic.cfg.head_hand_checkpoint, stats_path, sonic.cfg.unified_checkpoint
-        )
+        self.contract = DeployContract.from_files(sonic.cfg.body_checkpoint, stats_path, sonic.cfg.unified_checkpoint)
         if (
             self.contract.norm_stats_sha256 != cfg.data.norm_stats_sha256
             or tuple(plant.drives) != self.contract.drive_names
@@ -27,8 +25,8 @@ class SonicClient:
         ):
             raise ContractMismatchError("S0 plant, normalization or horizon differs from deployment")
         self.context = context or zmq.Context.instance()
-        self.contract.verify(peer_contract(self.rpc("hello")))
-        self.buffer = RealTimeChunkBuffer(cfg.grid, cfg.rtc, self.device)
+        self.contract.verify(DeployContract.from_dict(self.rpc("hello")))
+        self.buffer = RealTimeChunkBuffer(cfg.grid, cfg.rtc, self.device, self.contract.neck_preview_steps)
         self.action = BodyAction(plant)
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.pending = self.future = self.last_command = self.hold_start = None
@@ -52,15 +50,15 @@ class SonicClient:
     def _payload(self, obs, request):
         fields = dict(vars(obs))
         fields["rtc_mask"] = request.mask
-        # Only native 104D action tokens cross the transport, including the RTC prefix.
+        # Only native 78D body/servo frames cross the transport, including the RTC prefix.
         fields.pop("rtc_prefix")
-        return dict(observation=fields, prefix_104=request.prefix)
+        return dict(observation=fields, prefix_wire=request.prefix)
 
     def warmup(self, obs):
         fields = vars(obs).copy()
-        prefix = torch.zeros((*fields.pop("rtc_prefix").shape[:2], 104), device=self.device)
+        prefix = torch.zeros(fields.pop("rtc_prefix").shape, device=self.device)
         fields["rtc_mask"] = torch.zeros_like(obs.rtc_mask)
-        reply = self.rpc("warmup", observation=fields, prefix_104=prefix)
+        reply = self.rpc("warmup", observation=fields, prefix_wire=prefix)
         if reply != {"ready": True}:
             raise RuntimeError("S1 warmup did not complete")
 
@@ -79,18 +77,19 @@ class SonicClient:
         if result["anchor_ns"] != self.pending.anchor_ns:
             raise ValueError("S1 response anchor differs from request")
         plan = WirePlan(**{k: v.to(self.device) for k, v in result["plan"].items()})
-        for wire, rad in ((plan.tokens, plan.commands), (plan.keyframe_token, plan.keyframe_command)):
-            expected = self.sonic.bridge.tokenizer.decode(wire[..., 64:])[0]
-            if not torch.allclose(rad, expected, rtol=0, atol=2e-6):
-                raise ContractMismatchError("Head/hand command differs from decoding the transmitted FSQ digits")
+        lo, hi = self.sonic.bridge.bounds.unbind(-1)
+        for wire in (plan.actions, plan.keyframe_action):
+            rad = wire[..., 64:]
+            if (rad < lo - 1e-6).any() or (rad > hi + 1e-6).any():
+                raise ContractMismatchError("Servo target outside the negotiated joint limits")
         self.buffer.commit(self.pending, plan, ns)
         self.future = self.pending = None
         return True
 
     @torch.inference_mode()
     def command(self, ns, history):
-        wire, hh = self.buffer.take(ns)
-        body = self.sonic.step_controller_50hz(wire, history.to(self.device))
+        body_fsq, hh = self.buffer.take(ns)
+        body = self.sonic.step_controller_50hz(body_fsq, history.to(self.device))
         cmd = self.action.command(body, 0.0, head_hand_commands=hh)
         if self.buffer.hold_since is not None and ns >= self.buffer.hold_since:
             if self.hold_start is None:

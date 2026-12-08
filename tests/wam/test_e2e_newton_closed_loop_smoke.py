@@ -38,7 +38,7 @@ def test_newton_100_control_ticks(episode, device, record_property):
         opt.step()
     predictor = WAMPredictor(model, episode.video, episode.bridge, episode.stats)
     sonic = episode.sonic
-    contract = DeployContract.from_files(sonic.cfg.body_checkpoint, sonic.cfg.head_hand_checkpoint, cfg.data.norm_stats)
+    contract = DeployContract.from_files(sonic.cfg.body_checkpoint, cfg.data.norm_stats)
     server = WAMServer(predictor, contract, contract)
     with pytest.raises(ContractMismatchError):
         WAMServer(predictor, contract, replace(contract, norm_stats_sha256="b" * 64))
@@ -66,10 +66,8 @@ def test_rtc_contiguous_handoff_and_hysteresis(episode, device):
     buf = RealTimeChunkBuffer(cfg.grid, cfg.rtc, device)
     plan = episode.bridge.to_s0_packet(episode[0].action_trunk.to(device))
     wire = WirePlan(
-        plan.tokens,
-        plan.head_hand_cmd_rad,
-        plan.tokens[:, 0],
-        plan.head_hand_cmd_rad[:, 0],
+        plan.wire,
+        plan.wire[:, 0],
         torch.ones(1, 2, device=device),
         torch.tensor([[1.0, 0.8]], device=device),
     )
@@ -77,15 +75,19 @@ def test_rtc_contiguous_handoff_and_hysteresis(episode, device):
     req = buf.request(0, 0)
     buf.commit(req, wire, 0)
     for tick in range(20):
-        buf.take(tick * dt)
+        body, hh = buf.take(tick * dt)
+        assert torch.equal(body, plan.body_fsq[:, tick])
+        assert torch.equal(hh[:, :2], plan.head_hand_cmd_rad[:, tick + 3, :2])
+        assert torch.equal(hh[:, 2:], plan.head_hand_cmd_rad[:, tick + 1, 2:])
     req = buf.request(20 * dt, 4)
-    assert torch.equal(req.prefix[:, :4], wire.tokens[:, 20:24]) and req.mask.sum() == 4
-    candidate = replace(
-        wire, tokens=wire.tokens.roll(3, 1), commands=wire.commands.roll(3, 1), done=torch.ones_like(wire.done)
-    )
+    assert torch.equal(req.prefix[:, :4], wire.actions[:, 20:24]) and req.mask.sum() == 4
+    candidate = replace(wire, actions=wire.actions.roll(3, 1), done=torch.ones_like(wire.done))
     buf.commit(req, candidate, 20 * dt)
     for i in range(4):
-        assert torch.equal(buf.take((20 + i) * dt)[0], wire.tokens[:, 20 + i])
+        body, hh = buf.take((20 + i) * dt)
+        assert torch.equal(body, plan.body_fsq[:, 20 + i])
+        assert torch.equal(hh[:, :2], plan.head_hand_cmd_rad[:, 23 + i, :2])
+        assert torch.equal(hh[:, 2:], plan.head_hand_cmd_rad[:, 21 + i, 2:])
     assert buf.status == "RUNNING"
     req = buf.request(40 * dt, 4)
     with pytest.raises(ValueError, match="deadline"):

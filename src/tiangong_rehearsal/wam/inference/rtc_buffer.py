@@ -5,6 +5,9 @@ from enum import Enum
 from threading import RLock
 import torch
 
+from ...tracking.config.task import BODY_V5_NECK_PREVIEW_STEPS
+from ...tracking.mdp.actions import direct_head_hand_targets
+
 
 class ExecutionState(str, Enum):
     RUNNING = "RUNNING"
@@ -21,17 +24,17 @@ class Replan:
 
 @dataclass
 class WirePlan:
-    tokens: torch.Tensor
-    commands: torch.Tensor
-    keyframe_token: torch.Tensor
-    keyframe_command: torch.Tensor
+    actions: torch.Tensor
+    keyframe_action: torch.Tensor
     progress: torch.Tensor
     done: torch.Tensor
 
 
 class RealTimeChunkBuffer:
-    def __init__(self, grid, rtc, device):
+    def __init__(self, grid, rtc, device, neck_preview_steps=BODY_V5_NECK_PREVIEW_STEPS):
         self.grid, self.rtc, self.device = grid, rtc, device
+        self.neck_preview_steps = neck_preview_steps
+        self.servo_commands = None
         self.lock = RLock()
         self.anchor = self.plan = self.pending = self.last_tick = None
         self.status = ExecutionState.RUNNING
@@ -52,14 +55,14 @@ class RealTimeChunkBuffer:
                 raise ValueError("Invalid replan time or latency estimate")
             if self.pending is not None or self.anchor is not None and anchor_ns <= self.anchor:
                 raise ValueError("Stale or concurrent replan request")
-            prefix = torch.zeros(1, self.grid.horizon, 104, device=self.device)
+            prefix = torch.zeros(1, self.grid.horizon, 78, device=self.device)
             mask = torch.zeros(1, self.grid.horizon, dtype=torch.bool, device=self.device)
             if self.plan is not None:
                 start = self._offset(anchor_ns)
                 if start + delay > self.grid.horizon:
                     raise ValueError("Insufficient committed prefix")
                 prefix[:, :delay] = (
-                    self.plan.tokens[:, start : start + delay] if self.hold is None else self.hold[0][:, None]
+                    self.plan.actions[:, start : start + delay] if self.hold is None else self.hold[:, None]
                 )
                 mask[:, :delay] = True
             else:
@@ -75,27 +78,31 @@ class RealTimeChunkBuffer:
             if self.last_tick is not None and self.last_tick >= switch:
                 raise ValueError("Replan would rewrite an executed tick")
             shapes = (
-                (plan.tokens, (1, self.grid.horizon, 104)),
-                (plan.commands, (1, self.grid.horizon, 14)),
-                (plan.keyframe_token, (1, 104)),
-                (plan.keyframe_command, (1, 14)),
+                (plan.actions, (1, self.grid.horizon, 78)),
+                (plan.keyframe_action, (1, 78)),
                 (plan.progress, (1, 2)),
                 (plan.done, (1, 2)),
             )
             for x, shape in shapes:
                 if x.dtype != torch.float32 or x.shape != shape or not torch.isfinite(x).all():
                     raise ValueError("Malformed SONIC plan")
-            for token in (plan.tokens, plan.keyframe_token):
-                scaled = token * 16
+            for action in (plan.actions, plan.keyframe_action):
+                scaled = action[..., :64] * 16
                 if not torch.equal(scaled, scaled.round()) or (scaled < -16).any() or (scaled > 15).any():
                     raise ValueError("Off-lattice SONIC wire code")
             if ((plan.done < 0) | (plan.done > 1) | (plan.progress < 0) | (plan.progress > 1)).any():
                 raise ValueError("Invalid completion probabilities")
             if request.delay:
                 start = self._offset(request.anchor_ns)
-                # Keep the exact prior digit/context bytes on the committed prefix.
-                plan.tokens[:, : request.delay] = request.prefix[:, : request.delay]
-                plan.commands[:, : request.delay] = self.plan.commands[:, start : start + request.delay]
+                plan.actions[:, : request.delay] = request.prefix[:, : request.delay]
+            last = self.grid.horizon - 1
+            next_frame = (torch.arange(self.grid.horizon, device=plan.actions.device) + 1).clamp_max(last)
+            commands = direct_head_hand_targets(plan.actions[0, :, 64:], next_frame, last, self.neck_preview_steps)
+            if request.delay:
+                commands[: request.delay] = (
+                    self.servo_commands[start : start + request.delay] if self.hold is None else self.hold[:, 64:]
+                )
+            self.servo_commands = commands
             self.anchor, self.plan, self.pending = request.anchor_ns, plan, None
             decay = self.rtc.ema_decay
             prob, progress = plan.done[0, 1].item(), plan.progress[0, 1].item()
@@ -107,7 +114,7 @@ class RealTimeChunkBuffer:
             self.confirmed = self.confirmed + 1 if confirmed else 0
             if self.hold is None and self.confirmed >= self.rtc.confirmations:
                 self.status = ExecutionState.COMPLETED
-                self.hold = plan.keyframe_token.clone(), plan.keyframe_command.clone()
+                self.hold = plan.keyframe_action.clone()
                 self.hold_since = switch
 
     def take(self, ns):
@@ -118,7 +125,7 @@ class RealTimeChunkBuffer:
                 raise RuntimeError("No committed S0 plan")
             if self.hold is not None and ns >= self.hold_since:
                 self.last_tick = ns
-                return self.hold
+                return self.hold[:, :64], self.hold[:, 64:]
             i = self._offset(ns)
             self.last_tick = ns
-            return self.plan.tokens[:, i], self.plan.commands[:, i]
+            return self.plan.actions[:, i, :64], self.servo_commands[i : i + 1]

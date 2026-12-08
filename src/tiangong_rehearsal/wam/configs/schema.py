@@ -121,7 +121,6 @@ class CodecConfig:
     language_dim: int = 2048
     latent_channels: int = 48
     patch: int = 2
-    bridge_mode: str = "carry_safe_continuous"
 
     @property
     def spatial_stride(self):
@@ -129,7 +128,7 @@ class CodecConfig:
 
     @property
     def action_dim(self):
-        return {"carry_safe_continuous": 78, "direct_104d": 104}[self.bridge_mode]
+        return 78
 
 
 @dataclass
@@ -235,11 +234,8 @@ class WAMExperimentConfig:
     sonic_config: str = str(paths.CONFIGS / "sonic/unified_v6_align.yaml")
 
     def __post_init__(self):
-        if self.codec.video not in ("wan21", "wan", "patch_debug") or self.codec.bridge_mode not in (
-            "carry_safe_continuous",
-            "direct_104d",
-        ):
-            raise ValueError("Unknown video codec or SONIC bridge")
+        if self.codec.video not in ("wan21", "wan", "patch_debug"):
+            raise ValueError("Unknown video codec")
         if self.codec.latent_channels != {"wan21": 16, "wan": 48, "patch_debug": 3072}[self.codec.video]:
             raise ValueError("Codec latent channel count differs from its representation")
         if self.model.init == "cosmos_predict2_5" and self.codec.video != "wan21":
@@ -293,7 +289,7 @@ class WAMExperimentConfig:
             or not 0 <= self.rtc.ema_decay < 1
         ):
             raise ValueError("Invalid RTC clock or confirmation schedule")
-        if self.codec.action_dim not in (78, 104) or self.model.hidden_size % self.model.heads:
+        if self.model.hidden_size % self.model.heads:
             raise ValueError("Invalid stream dimensions")
         if self.train.grad_accum < 1 or self.train.steps < 1 or self.codec.patch < 1:
             raise ValueError("Invalid training dimensions")

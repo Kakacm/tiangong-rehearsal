@@ -21,7 +21,6 @@ from ..losses.bundle import WAMLossBundle
 from ..losses.flow_matching import training_inputs
 from ..models.wam_model import WAMModel
 from ..tokenizers.base import build_video
-from ..tokenizers.sonic_bridge import SonicBridge
 from .checkpoint import save_checkpoint, resume, initialize_stage
 from .distributed import setup, wrap, bare, seed_all, gradient_sync
 from .scheduler_ema import build_optimizer, build_schedule, update_ema
@@ -39,7 +38,7 @@ class Trainer:
         self.optimizer = build_optimizer(self.model, cfg.train)
         self.scheduler = build_schedule(self.optimizer, cfg.train)
         self.sonic = sonic
-        self.bridge = SonicBridge(sonic.bridge.tokenizer, cfg.codec.bridge_mode)
+        self.bridge = sonic.bridge
         self.loss = WAMLossBundle(cfg, dataset.stats, sonic, self.bridge)
         self.cursor = MixtureCursor(dataset, cfg.data.mixture, cfg.train.seed, rt.rank, rt.world)
         self.loader = DataLoader(
@@ -54,7 +53,6 @@ class Trainer:
         self.contract = replace(
             DeployContract.from_files(
                 sonic.cfg.body_checkpoint,
-                sonic.cfg.head_hand_checkpoint,
                 cfg.data.norm_stats,
                 sonic.cfg.unified_checkpoint,
             ),

@@ -102,7 +102,7 @@ def read_checkpoint(directory, contract):
     if state["schema_version"] != 1:
         raise ValueError("Unsupported training checkpoint schema")
     if contract is not None:
-        contract.verify(DeployContract(**state["contract"]))
+        contract.verify(DeployContract.from_dict(state["contract"]))
         upgrade_visual_config(state["config"])
     elif state["contract"] is not None:
         raise ValueError("Expected a SONIC alignment checkpoint")

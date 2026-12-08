@@ -7,7 +7,7 @@ import warp as wp
 from ..asset import sha
 from ..config.load import legacy_task_cfg
 from ..config.task import DEFAULT_ACTION, TaskCfg
-from ..mdp.actions import ACTIONS
+from ..mdp.actions import ACTIONS, direct_head_hand_targets
 from ..mdp.context import RewardContext
 from ..mdp.manager import RewardManager
 from .kinematics import CollisionProxy, Kinematics, mesh_points, wrist_points
@@ -46,7 +46,7 @@ class TrackingTask:
         self.device = env.device
         self.tokenizer = None
         self.tokenizer_sha = None
-        if cfg.action.head_hand == "decoder" or cfg.observations.head_hand_conditioning:
+        if cfg.action.head_hand == "decoder":
             from ..models.head_hand import load_tokenizer
             path = cfg.action.head_hand_checkpoint
             self.tokenizer_sha = sha(path)
@@ -148,6 +148,10 @@ class TrackingTask:
         if self.cfg.action.head_hand == "decoder":
             return self.action.command(action, offset, head_hand_commands=window["head_hand_commands"])
         target = bank.arr["q"][next_frame] if self.needs_reference else None
+        if target is not None and self.cfg.action.neck_preview_steps:
+            end = bank.end_for_frame[next_frame] if hasattr(bank, "end_for_frame") else len(bank.arr["q"]) - 1
+            servo = direct_head_hand_targets(bank.arr["q"][:, 29:], next_frame, end, self.cfg.action.neck_preview_steps)
+            return self.action.command(action, offset, head_hand_commands=servo)
         return self.command(action, offset, target, hand)
 
     def read(self):

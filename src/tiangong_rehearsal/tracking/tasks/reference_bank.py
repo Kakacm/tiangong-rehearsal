@@ -60,7 +60,7 @@ class ReferenceMotionBank:
             return torch.as_tensor(values, device=device)
 
         groups = defaultdict(list)
-        start, length = [], []
+        start, length, samples = [], [], []
         self.manifest = []
         pos = 0
         verified = set()
@@ -95,6 +95,7 @@ class ReferenceMotionBank:
                 groups[k].append(x)
             start.append(pos)
             length.append(span["windows"])
+            samples.append(span["samples"])
             pos += span["samples"]
             self.manifest.append(
                 dict(
@@ -110,6 +111,7 @@ class ReferenceMotionBank:
         self.offset = on_device(OFFSETS)
         self.starts = on_device(start)
         self.ends = self.starts + on_device(length) - 1
+        self.end_for_frame = torch.repeat_interleave(self.ends, on_device(samples).long())
         # One-second return bins sample only starts with a valid outgoing transition.
         bins = [
             (j, t, min(t + 50, s + num - 1))

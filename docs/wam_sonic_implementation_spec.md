@@ -7,17 +7,15 @@
 ## 0. Mandatory Prerequisites & Codebase Anchors
 
 ### 0.1 Git Branch & Checkpoint Provenance
-1. **Required Base Branch**: Implementation **must** start from (or merge) `origin/feature/head-hand-curriculum` (commit `c5abe68`, currently checked out in sibling worktree `/home/eai/Documents/code/tiangong-rehearsal-hh`), because `BodySonic(head_hand_conditioning=True)` and `HeadHandTokenizer` live on that branch. Do **not** overwrite uncommitted probe files in `/home/eai/Documents/code/tiangong-rehearsal` without creating a clean feature branch (e.g. `feature/tiangong-wam-v1` branched from `origin/feature/head-hand-curriculum`).
+1. **Required Base Branch**: Implementation **must** start from (or merge) `origin/feature/head-hand-curriculum` (commit `c5abe68`, currently checked out in sibling worktree `/home/eai/Documents/code/tiangong-rehearsal-hh`), and incorporates the direct-servo tracking change from `112f02b`. Do **not** overwrite uncommitted probe files in `/home/eai/Documents/code/tiangong-rehearsal` without creating a clean feature branch (e.g. `feature/tiangong-wam-v1` branched from `origin/feature/head-hand-curriculum`).
 2. **Anchor SONIC S0 Body Checkpoint**:
    - Server (`Hi-CVPR-lab2`): `/root/workspace/runs/tiangong-hh/body_v5_scratch_20261207_183333_e11776/final.pt`
    - Local mirror: `/home/eai/Documents/code/tiangong-rehearsal-hh/runs/tracking/body_v5_scratch_20261207_183333_e11776/final.pt` (20,000 iterations, `task_preset="body_v5"`).
-3. **Anchor Neck + Revo2 Hand Tokenizer Checkpoint**:
-   - Relative path: `data/tracking/head_hand/tokenizer_v1/head_hand.pt`
-   - Verified SHA-256: `2cf6019fee17d3c6d23c8de90152a996d9314beac230581d99f001be8bc780be`
+3. **Direct neck and hand control**. Joint limits come from the Tiangong asset, including coupled finger limits. The v2 deployment contract binds their fingerprint. The body checkpoint above is a warm start. The loader retains body weights and the final measured servo frame's input columns from older controllers.
 4. **Production foundation weights**. The three training stages inherit `configs/wam/base_groot2.yaml`, which pins the Hugging Face revisions for the Cosmos-Predict2.5-2B base/pre-trained EMA, Wan2.1 VAE and frozen Cosmos-Reason1-7B. The legacy `base_turbo.yaml` recipe pairs the adapted Wan2.1-1.3B backbone with Wan2.2 and Reason2.
 5. **Reusable Existing Modules (Do NOT Duplicate)**:
    - `src/tiangong_rehearsal/tracking/models/sonic.py` (`BodySonic`, `TokenPolicy`, `FSQ_LEVELS=32`, `_BodyFSQ`, `body_features`)
-   - `src/tiangong_rehearsal/tracking/models/head_hand.py` (`HeadHandTokenizer`, `load_tokenizer`)
+   - `src/tiangong_rehearsal/tracking/models/head_hand.py` (`joint_bounds`)
    - `src/tiangong_rehearsal/tracking/tasks/state.py` (`proprio`, `proprio_dim`, `BODY_PROPRIO=93`)
    - `src/tiangong_rehearsal/tracking/tasks/kinematics.py` & `tiangong.py` (43-drive order, differentiable FK, servo limits)
    - `src/tiangong_rehearsal/wam/annotations.py` (T1 episode summary + T2 half-open subtask intervals `[start_s, end_s)` & `boundary_frame`)
@@ -30,7 +28,7 @@
 4. **Unified Interfaces**: Train, offline evaluation, Newton closed-loop evaluation, and real-robot deployment must call the exact same `WAMModel`, `WAMDenoiser`, and `SonicBridge` code paths.
 5. **Training Reliability**: Support single-GPU and multi-GPU `torchrun` (`PyTorch FSDP2` and `DDP`), `bf16` mixed precision with explicit `fp32` guards on `SO(3)` / `atanh` / `acos` / `FSQ`, gradient accumulation, EMA weights, atomic checkpoint writes (`.tmp` + `os.replace`), exact resume (model, EMA, optimizer, scheduler, per-rank RNG states, DataLoader step/epoch cursor), deterministic validation set, and W&B logging.
 6. **Strict Data Contracts**: Enforce explicit tensor shape, dtype, coordinate frame, physical units, `int64` nanosecond timestamps, and pinned normalization statistics. Hard-fail on NaN/Inf, timestamp reversal, or future leakage.
-7. **Train–Deploy Consistency**: Every WAM checkpoint directory must emit an immutable `deploy_contract.json` binding clock rates (`50 Hz`), horizon (`50` steps), 43-drive order, normalization stats SHA-256, `sonic_checkpoint_sha256`, and `head_hand_checkpoint_sha256`. Deployment servers must refuse to start on any mismatch.
+7. **Train–Deploy Consistency**: Every WAM checkpoint directory must emit an immutable `deploy_contract.json` binding clock rates (`50 Hz`), horizon (`50` steps), 43-drive order, normalization stats SHA-256, `sonic_checkpoint_sha256`, and `servo_bounds_sha256`. Deployment servers must refuse to start on any mismatch.
 8. **Strict Verification**: Zero silent fallbacks, zero caught-and-ignored exceptions, zero dummy outputs. Every phase ships with automated `pytest` unit, integration, and smoke tests.
 
 ---
@@ -48,7 +46,7 @@
 - **Optimizer & Schedule Recipes (Sec. 4.7.1, E.5, G.2, K.4)**: `AdamW` ($\beta_1=0.9, \beta_2=0.95$, weight decay `0.01`), `BF16` mixed precision, Warmup-Stable-Decay (`WSD`) LR schedule (`lr = 5e-5` main training, `3e-5` post-training), random `95%` spatial crop resized to `224 x 320`.
 
 ### 1.2 Inherited from Tiangong SONIC `body_v5` & Upstream `gear_sonic`
-- **`50 Hz` (`20 ms`) S0 Control Contract**: `BodySonic` runs at `50 Hz` (`4 x 5 ms` physics substeps), consuming a `64D` 32-level FSQ body token (`2 x 32`), `10 x 93D` body proprioception history, `40D` `HeadHandTokenizer` FSQ token, and `10 x 28D` neck/hand `(q, qd)` history (`1314D` total) to output `29D` body joint targets, paired with `14D` neck + Revo2 hand targets (`43` total drives).
+- At 50 Hz the body actor consumes 64 FSQ values (two 32-dimensional slots), ten 93D body state frames and the current 28D measured neck/hand state. Its 1022 inputs produce 29 body actions. The two neck and twelve hand position targets go directly to their servos.
 - **Upstream Multi-Modal Bottleneck Alignment (`UniversalTokenModule`)**: Modality-specific encoders map heterogeneous motion inputs into the shared pre-FSQ bottleneck with `1.0 * L_align + 1.0 * L_cycle + 0.01 * L_recon`.
 
 ### 1.3 Autonomous Designs Specific to Tiangong-WAM
@@ -64,12 +62,9 @@
    - $\mathbf{z}_{\text{kf}}^{\text{vis}}$ lives in the **exact `Wan 2.1 VAE` single-frame latent space**, decoding directly via frozen `Wan 2.1 VAE.decode` into the **pixel-level subtask keyframe image**.
    - $\mathbf{z}_{\text{kf}}^{\text{mot}}$ decodes into the **keyframe SONIC token & keyframe robot/SMPL posture**.
    - `ProgressHead` reads pooled `[Obs, Z_kf]` features to output `(subtask_progress, episode_progress, subtask_done_logit, task_done_logit)`.
-3. **Carry-Safe `64D + 14D <-> 104D` Neck/Hand Bridge (Zero-Retrain `body_v5` Compatibility)**:
-   - `HeadHandTokenizer` (`head_hand.py` L42–69) encodes joint angles using base-32 radix digits `value = 32 * coarse + fine`. Under continuous Flow Matching, a `31 -> 32` transition causes a full-scale `fine: 31 -> 0` cliff; a 1-bin desync causes a `3.1%` finger jump.
-   - The wire packet contains 64 body FSQ values and 40 neck/hand values. The default 78D WAM trunk keeps the body values and 14 continuous next-tick joint commands. The design target is to reconstruct the packet from the predicted 50 Hz trajectory.
-   - The current packet builder encodes each predicted command as a ten-sample held pose with zero velocity. This preserves the command with high precision but changes the 12 learned motion-context entries on moving examples. The reference tokenizer samples offsets 0 through 45 control ticks in increments of five. Re-encoding a trajectory therefore needs the current pose, estimated velocities and a policy for the last 0.9 s of lookahead. The `direct_104d` configuration trains the action head on all 104 wire entries and preserves the original context when the predicted entries are exact.
+3. **Direct servo trajectory**. At each 20 ms grid time the WAM action label contains the body's 64 FSQ coordinates and the 14 normalized joint positions from that exact reference state. The wire carries the body coordinates and joint positions in radians. For the transition from frame `j`, the fingers follow frame `j+1` and the neck follows frame `j+3`. Indices at a chunk boundary saturate at its last frame. RTC preserves issued and committed commands across handoffs.
 4. **Frozen-Anchor Multi-Modal SONIC `S0` (`UnifiedSonicPolicy`)**:
-   - Anchors on `body_v5/final.pt` (`E_robot`, `FSQ`, `kin`, `control`) and trains pluggable `E_human`, `E_smpl`, `E_teleop` encoders + kinematic `MotionDecoder` into the exact same `104D` token space, followed by optional Newton SuperMimic multi-branch co-tuning.
+   - Anchors on `body_v5/final.pt` (`E_robot`, `FSQ`, `kin`, `control`) and trains pluggable `E_human`, `E_smpl`, `E_teleop` encoders + kinematic `MotionDecoder` into the shared 64D body space, followed by optional Newton SuperMimic multi-branch co-tuning.
 
 ---
 
@@ -88,15 +83,15 @@
 | Tensor Key | Shape | Dtype | Coordinate Frame & Units | Valid Mask / Guard |
 | :--- | :--- | :--- | :--- | :--- |
 | `obs.images` | `[B, V, 5, 3, 224, 320]` | `uint8` -> `bf16` | Camera optical RGB, normalized to `[-1, 1]` | `obs.view_mask: [B, V]` (`bool`) |
-| `obs.proprio` | `[B, 10, 121]` | `fp32` | Pelvis-local `93D` body (`g, w, q-q0, qd, prev_a`) + `28D` neck/hand `(q, qd)` at `50 Hz` | Exact `tracking/tasks/state.py` |
+| `obs.proprio` | `[B, 10, 121]` | `fp32` | Pelvis-local `93D` body (`g, w, q-q0, qd, prev_a`) + `28D` neck/hand `(q, qd)` at `50 Hz`. The model selects the latest neck/hand frame | Exact `tracking/tasks/state.py` |
 | `obs.instruction_emb` | `[B, L_txt, D_vlm]` | `bf16` | Frozen `Cosmos-Reason1-7B` concatenated standardized layer features (512 tokens × 100352 features) for **T1** task | `obs.instruction_mask: [B, L_txt]` |
 | `obs.anchor_ns` | `[B]` | `int64` | Monotonic episode capture clock in nanoseconds ($t_0$) | Strictly causal: all `obs` $\le t_0$ |
 | `obs.rtc_prefix` | `[B, 50, D_act]` | `fp32` | Optional committed action trunk prefix (`0` if cold start) | `obs.rtc_mask: [B, 50]` (`bool`) |
 | `sup.kf_vis_latent` | `[B, V, 1, 16, 28, 40]` | `bf16` | `Wan 2.1` single-frame latent at $t_{\text{kf}} = b_k - 1$, standardized by Wan latent stats | `sup.has_kf_vis: [B, V]` |
-| `sup.kf_mot_target` | `[B, D_kf_mot]` | `fp32` | `78D` (or `104D`) SONIC token at $t_{\text{kf}}$ + `58D` pelvis-yaw-relative Tiangong pose (`43D q + 6D root_R + 3D root_dp + 6D wrists`) | `sup.has_kf_mot: [B]` |
+| `sup.kf_mot_target` | `[B, D_kf_mot]` | `fp32` | 78D body/servo action at $t_{\text{kf}}$ + `58D` pelvis-yaw-relative Tiangong pose (`43D q + 6D root_R + 3D root_dp + 6D wrists`) | `sup.has_kf_mot: [B]` |
 | `sup.progress` | `[B, 2]` | `fp32` | `(p_sub, p_ep)` clamped to `[0.0, 1.0]` | `sup.has_subtask: [B]` masks `p_sub` |
 | `sup.done` | `[B, 2]` | `fp32` | `(subtask_done, task_done)` in `{0.0, 1.0}` (`1.0` when $t_{\text{kf}} - t_0 \le \Delta_{\text{done}}$, default `0.10 s`) | `sup.has_subtask: [B]` masks `subtask_done` |
-| `sup.action_trunk` | `[B, 50, 78]` (cfg `104`) | `fp32` | `64D` Body FSQ `[-1,1]` + `14D` neck/hand normalized `[-1,1]` over $t_0 + j \cdot 20\text{ ms}$ | `sup.action_mask: [B, 50]` |
+| `sup.action_trunk` | `[B, 50, 78]` | `fp32` | `64D` Body FSQ `[-1,1]` + `14D` neck/hand normalized `[-1,1]` over $t_0 + j \cdot 20\text{ ms}$ | `sup.action_mask: [B, 50]` |
 | `sup.fut_vis_latent` | `[B, V, 2, 16, 28, 40]` | `bf16` | Causal `Wan 2.1` future video latents (`frames 5..12` of 13-frame clip) | `sup.has_fut_vis: [B, V]` |
 | `sup.robot_motion` | `[B, 50, 58]` | `fp32` | Anchor-pelvis-yaw-aligned `43D q_rad + 3D root_pos + 6D root_rot6d + 6D wrist_pos`, Z-scored | `sup.robot_motion_mask: [B, 50]` |
 | `sup.smpl_motion` | `[B, 50, 153]` | `fp32` | Optional SMPL: anchor-yaw-aligned `3D trans + 6D root_orient + 24x6D body_pose`, Z-scored | `sup.smpl_motion_mask: [B, 50]` |
@@ -112,37 +107,21 @@
 ## 3. Unified Multi-Modal SONIC Executor (`S0`) Specification
 
 ### 3.1 Architecture (`src/tiangong_rehearsal/sonic/`)
-`UnifiedSonicPolicy` wraps and extends `BodySonic(quantized=True, small=False, head_hand_conditioning=True)` + frozen `HeadHandTokenizer`:
+The frozen body anchor encodes a ten-frame robot reference window into two 32-dimensional FSQ slots. Its kinematic decoder reconstructs ten 64D body frames. The optional SMPL decoder predicts ten 153D pose frames. The body controller reads 64 FSQ coordinates, ten 93D body observations and the latest measured 28D neck/hand state.
 
-1. **Shared Bottleneck & Decoders (Initialized from `body_v5/final.pt` + `head_hand.pt`)**:
-   - Body Token Space: `2 slots x 32 dims = 64D`, 32-level FSQ (`[-1, 1]`).
-   - Neck/Hand Token Space: `40D` (`8D` neck + `2 x 16D` hands), 32-level FSQ (`[-1, 1]`).
-   - Physical Controller (`self.control`): `1314D -> (2048, 2048, 1024, 1024, 512, 512) -> 29D` body targets at `50 Hz`, plus `HeadHandTokenizer.decode` -> `14D` neck/hand targets (`43` total drives).
-   - Body Kinematic Decoder (`self.kin`): `64D -> (2048, 1024, 512, 512) -> 10 x 64D` Tiangong reference window.
-   - Optional Cross-Modal Kinematic Decoders (`self.smpl_kin`): `64D -> 10 x 153D` SMPL window (enabled when `smpl` modality is active).
-
-2. **Pluggable Modality Encoders (`self.encoders: nn.ModuleDict`)**:
-   - `"robot"` (Teacher / Anchor, loaded from `body_v5`): `10 x 64D -> 64D` body pre-FSQ logits `h_robot`, plus `HeadHandTokenizer.encode` -> `40D` `z_hh`.
-   - `"human_ego"` (Human-1M ego camera + 3D hands):
-     - Body branch: `10` future steps (`0.1 s` spacing) of head/camera pose (`pos 3D + rot 6D + lin/ang vel 6D` relative to current head yaw frame) + left/right wrist 3D poses (`2 x 9D`) + visibility flags (`2D`) = `10 x 35D` -> MLP `(1024, 1024, 512, 512)` -> `2 x 32D` pre-FSQ `h_human`.
-     - Neck/Hand branch: `10` steps of head pitch/yaw proxy + left/right 21 hand keypoints (`2 x 21 x 3D` wrist-local) -> lightweight MLP predicting smooth normalized `14D` `(q_hh, qd_hh)` -> `HeadHandTokenizer.encode` -> `40D` `z_hh`.
-   - `"smpl"` (SMPL / SMPL-X whole-body):
-     - Body branch: `10` future steps (`0.1 s` spacing) of pelvis-relative root `(dp 3D, R_6d 6D, v 3D, w 3D)` + `24 x 6D` joint rotations = `10 x 159D` -> MLP `(2048, 1024, 512, 512)` -> `2 x 32D` pre-FSQ `h_smpl`.
-     - Neck/Hand branch (when SMPL-X / MANO hand joints exist, else neutral/masked): MLP -> `14D` -> `HeadHandTokenizer.encode` -> `40D` `z_hh`.
-   - `"teleop"` (VR 3-point + glove):
-     - `10` steps (or causal `1`-step real-time mode with `time_in=1`) of HMD + 2 controller poses + 12 finger curls -> `h_teleop` + `z_hh`.
+The human ego, SMPL and teleoperation encoders project their own motion features (35D, 159D and 39D per frame) into the shared body space. For every modality, the synchronized Tiangong state supplies the 14 servo angles at that frame. Human-1M uses its retargeted state. Only the body latent goes through the physical controller.
 
 ### 3.2 Two-Stage S0 Training Recipe
 - **Stage S0-A (Offline Multi-Modal Bottleneck Alignment, Fast Supervised)**:
-  - Freeze `encoders["robot"]`, `fsq`, `kin`, `control`, and `HeadHandTokenizer`.
+  - Freeze `encoders["robot"]`, `fsq`, `kin`, and `control`.
   - Train active non-robot encoders (`human_ego`, `smpl`, `teleop`) and optional `smpl_kin` on paired/retargeted windows (`Human-1M <-> v01 Tiangong retarget`, `AMASS/OMOMO SMPL <-> Tiangong retarget`):
-    $$\mathcal{L}_{\text{S0-A}} = 1.0 \cdot \|h_m - \text{sg}(h_{\text{robot}})\|_2^2 + 1.0 \cdot \|E_{\text{robot}}(K_{\text{body}}(z_m)) - \text{sg}(h_{\text{robot}})\|_2^2 + 0.01 \cdot \|K_{\text{body}}(z_m) - X_{\text{robot}}\|_2^2 + 1.0 \cdot \|\hat{q}_{\text{hh}, m} - q_{\text{hh, robot}}\|_1$$
-    masked by per-frame `motion_ok` and hand visibility flags.
+    $$\mathcal{L}_{\text{S0-A}} = 1.0 \cdot \|h_m - \text{sg}(h_{\text{robot}})\|_2^2 + 1.0 \cdot \|E_{\text{robot}}(K_{\text{body}}(z_m)) - \text{sg}(h_{\text{robot}})\|_2^2 + 0.01 \cdot \|K_{\text{body}}(z_m) - X_{\text{robot}}\|_2^2$$
+    masked by per-frame `motion_ok`.
   - Hyperparameters: `AdamW`, `lr = 3e-4`, cosine decay to `1e-5`, batch size `512`, `30,000` steps (~25 min on 1 GPU).
 - **Stage S0-B (Closed-Loop Newton SuperMimic Multi-Branch Co-Adaptation)**:
   - Warm-start `TrackingRunner (--method sm)` from Stage S0-A + `body_v5/final.pt` critic & dynamics model.
   - Per rollout environment lane, sample active encoder branch $m \sim \text{Categorical}(\text{robot}=0.4, \text{human\_ego}=0.4, \text{smpl}=0.2)$.
-  - Keep `FSQ` and `HeadHandTokenizer` frozen; fine-tune `control` (`lr = 3e-5`) and non-robot encoders (`lr = 1e-4`) with auxiliary `L_align + L_recon` active so physical tracking error stays `< 20 mm` across all modalities.
+  - Keep `FSQ` frozen; fine-tune `control` (`lr = 3e-5`) and non-robot encoders (`lr = 1e-4`) with auxiliary `L_align + L_recon` active so physical tracking error stays `< 20 mm` across all modalities.
 
 ---
 
@@ -153,7 +132,7 @@ All streams project to the DiT hidden dimension $D$ (e.g. `D = 1536` for `Wan2.1
 
 1. **Group 0 — Observation Context (`clean / noise-augmented`, $\sigma = \sigma_c$, `is_denoised = False`)**:
    - `obs_vis_tokens` has shape `[B, V * 2 * 280, D]` on the base grid. Each camera has a view embedding and each patch has a temporal and spatial rotary position.
-   - `obs_state_tokens`: `[B, 2, D]` (`StateEncoder` MLP mapping latest `proprio [B, 10, 121]` into 2 register tokens).
+   - `obs_state_tokens`: `[B, 2, D]` (`StateEncoder` MLP mapping ten 93D body frames and one 28D head/hand state into 2 register tokens).
 2. **Group 1 — Subtask Keyframe & Progress (`flow time` $\sigma_{\text{kf}} \in [0, 1]$)**:
    - `kf_vis_tokens`: `[B, V * 280, D]` (noisy `Wan 2.1` single-frame keyframe latent $\mathbf{z}_{\text{kf}, \sigma}^{\text{vis}}$ + `TimestepEncoder(sigma_kf)` + `view_embedding[v]`).
    - `kf_mot_token`: `[B, 2, D]` (noisy keyframe SONIC + pose latent $\mathbf{z}_{\text{kf}, \sigma}^{\text{mot}}$) + `prog_query_token`: `[B, 1, D]` (clean learnable query token at $\sigma=0$ for `ProgressHead`).
@@ -248,7 +227,7 @@ Pass the emitted `manifest`, `manifest_sha256`, `norm_stats` and `norm_stats_sha
 
 ### 6.2 Three-Stage WAM Training Curriculum (Following GR00T 2 Sec. 4.1 + Sec. I.2)
 1. **Stage WAM-1 (Multi-Modal World + Keyframe + Unified SONIC Pretraining, `30k–50k` steps, `lr=5e-5`)**:
-   - Mixture: Human-1M ego-video (with `S0` `human_ego` SONIC tokens + T1/T2 subtasks) + SMPL motion-video + Tiangong retargeted corpus.
+   - Mixture: Human-1M ego-video (with retargeted body FSQ, servo positions and T1/T2 subtasks) + SMPL motion-video + Tiangong retargeted corpus.
    - Trains all 4 capabilities jointly: Subtask Keyframe `Z_kf`, Progress/Done, 50-step SONIC Action Trunk, and Action-Conditioned Future Video + Motion.
 2. **Stage WAM-2 (Tiangong Embodiment Post-Training, `20k–30k` steps, `lr=3e-5`)**:
    - Upweight verified Tiangong 43-DoF trajectories + real/sim robot camera views (`80%` robot, `20%` co-train human regularization to preserve open-vocabulary language generalization, per GR00T 2 Sec. 4.4.3).
@@ -263,10 +242,10 @@ Pass the emitted `manifest`, `manifest_sha256`, `norm_stats` and `norm_stats_sha
 1. `predict_policy(obs: WAMObservationBatch, num_steps: int = 2, decode_keyframe_rgb: bool = False) -> PolicyOutput`:
    - Runs **only** `Groups {0, 1, 2}` (`Obs -> Keyframe/Progress -> 50-step SONIC Action Trunk`).
    - Default `num_steps = 2` Euler steps (`sigma: 1.0 -> 0.5 -> 0.0`), caches Group 0 `Obs` self-attention K/V and Cosmos text cross-attention K/V on step 0 and reuses them on step 1!
-   - Applies `SonicBridge.to_s0_packet()` -> outputs `SonicActionPacket(body_fsq=[B, 50, 64], head_hand_fsq=[B, 50, 40], head_hand_cmd_rad=[B, 50, 14], subtask_progress, episode_progress, subtask_done, task_done)`.
+   - Applies `SonicBridge.to_s0_packet()` -> outputs `SonicActionPacket(body_fsq=[B, 50, 64], head_hand_cmd_rad=[B, 50, 14], subtask_progress, episode_progress, subtask_done, task_done)`.
    - When `decode_keyframe_rgb=True` (e.g., at subtask transitions or debug monitor), decodes `kf_vis_latent` via `Wan 2.1 VAE.decode` into the predicted `224x320` subtask keyframe image.
 2. `predict_world(obs: WAMObservationBatch, sonic_action_trunk: torch.Tensor, num_steps: int = 4) -> WorldRolloutOutput`:
-   - Takes current image(s) + proprio + **any** `50`-step SONIC action trunk (`[B, 50, 104]` or `[B, 50, 78]`), sets Group 2 to clean conditioning ($\sigma_{\text{act}} = 0$), and denoises Group 3 (`Future Video Latents + Future Robot/SMPL Motion`).
+   - Takes current image(s) + proprio + **any** `50`-step SONIC action trunk (normalized `[B, 50, 78]`), sets Group 2 to clean conditioning ($\sigma_{\text{act}} = 0$), and denoises Group 3 (`Future Video Latents + Future Robot/SMPL Motion`).
    - Decodes `fut_vis_latent` via `Wan 2.1 VAE.decode` -> `[B, V, 8, 3, 224, 320]` pixel-level future world video + `50`-step 3D robot/SMPL motion trajectory.
 
 ### 7.2 Asynchronous `1–2 Hz` S1 <-> Synchronous `50 Hz` S0 Execution Loop
@@ -277,10 +256,10 @@ Pass the emitted `manifest`, `manifest_sha256`, `norm_stats` and `norm_stats_sha
   - **Task Completion State Machine**: When EMA-smoothed `task_done_prob > 0.85` AND `episode_progress > 0.90` for `N_confirm = 2` consecutive replans, transitions status to `COMPLETED` and commands SONIC `S0` to smoothly hold the final keyframe standing/rest token rather than extrapolating out-of-distribution motion.
 - **`DeployContract` Verification (`wam/contracts/deploy_contract.json`)**:
   - Checked on both `WAMServer` startup and `SonicClient` handshake:
-    - `schema_version == 1`
+    - `schema_version == 2`
     - `control_hz == 50`, `action_horizon == 50`, `dt_ns == 20_000_000`
     - `drive_names == control_joints()` (exact 43 Tiangong + Revo2 joint names)
-    - `sonic_body_checkpoint_sha256` & `head_hand_checkpoint_sha256` match loaded `S0` weights
+    - `sonic_body_checkpoint_sha256` & `servo_bounds_sha256` match the loaded body weights and ordered asset limits
     - `norm_stats_sha256` matches loaded dataset normalization JSON
 
 ---
@@ -304,7 +283,7 @@ src/tiangong_rehearsal/
 │   ├── __init__.py
 │   ├── config.py                  # UnifiedSonicConfig dataclass + safe YAML loader
 │   ├── encoders.py                # HumanEgoEncoder, SmplEncoder, TeleopEncoder
-│   ├── unified_policy.py          # UnifiedSonicPolicy (loads body_v5/final.pt + head_hand.pt)
+│   ├── unified_policy.py          # UnifiedSonicPolicy (loads body_v5/final.pt)
 │   ├── align_losses.py            # L_align, L_cycle, L_recon, L_hh with visibility masks
 │   └── train_align.py             # CLI trainer for Stage S0-A + export for Stage S0-B SM
 │
@@ -324,7 +303,7 @@ src/tiangong_rehearsal/
     │   ├── video_wan.py           # Frozen Wan 2.1/2.2 VAE wrapper (causal 1+4k & single-frame kf)
     │   ├── video_patch_debug.py   # Lightweight invertible patch codec ONLY for fast CPU unit tests
     │   ├── language_vlm.py        # Frozen Cosmos language encoder + SHA-256 embedding cache
-    │   └── sonic_bridge.py        # Carry-safe 64D+14D <-> 104D SONIC S0 packet bridge
+    │   └── sonic_bridge.py        # Body FSQ + continuous servo radians
     ├── datasets/
     │   ├── __init__.py
     │   ├── manifest.py            # Snapshot SHA-256 verification, norm stats, window QC index
@@ -380,9 +359,9 @@ tests/wam/
 ## 9. Phased Implementation Plan & Acceptance Gates
 
 ### Phase 1: Configs, Strict Contracts & Unified Multi-Modal SONIC (`S0`)
-- **Deliverables**: `wam/configs/`, `wam/contracts/`, `wam/tokenizers/sonic_bridge.py`, and `sonic/` (`UnifiedSonicPolicy` loading `body_v5/final.pt` + `head_hand.pt`, adding `human_ego`, `smpl`, `teleop` encoders and `train_align.py`).
+- **Deliverables**: `wam/configs/`, `wam/contracts/`, `wam/tokenizers/sonic_bridge.py`, and `sonic/` (`UnifiedSonicPolicy` loading `body_v5/final.pt`, adding `human_ego`, `smpl`, `teleop` encoders and `train_align.py`).
 - **Acceptance Gate (`pytest tests/wam/test_sonic_bridge_and_unified_s0.py`)**:
-  1. Load real `body_v5/final.pt` + `head_hand.pt` (verify SHA `2cf6019f...`), run `SonicBridge` carry-safe roundtrip `ref -> 78D -> 104D -> decode`, assert neck/hand angle max error `< 0.2 deg` with zero base-32 carry spikes across `0..1023` sweep.
+  1. Load the pinned body checkpoint, verify continuous joint angles across the drive range and perturb adjacent reference frames and measured servo history to verify current-frame conditioning.
   2. Run 50 steps of `train_align.py` on synthetic/pilot paired `(robot, human_ego, smpl)` batch; assert `L_align`, `L_cycle`, `L_recon` monotonically decrease and `UnifiedSonicPolicy.step_controller_50hz` outputs identical `29D` actions on `"robot"` branch as raw `BodySonic` (`max_abs_diff < 1e-6`).
   3. Assert `DeployContract` raises `ContractMismatchError` when drive order, `dt_ns`, or checkpoint SHA is altered.
 
@@ -408,5 +387,5 @@ tests/wam/
 ### Phase 5: Noisy-Prefix RTC, Newton 50 Hz Closed-Loop Eval & S1–S0 Deployment
 - **Deliverables**: `wam/inference/rtc_buffer.py`, `wam/evaluation/sim_eval.py`, `wam/deployment/`.
 - **Acceptance Gate (`pytest tests/wam/test_e2e_newton_closed_loop_smoke.py`)**:
-  1. Spin up `WAMPredictor` (`S1`) + `RealTimeChunkBuffer` + `UnifiedSonicPolicy` (`S0` loaded with `body_v5/final.pt` + `head_hand.pt`) inside the `50 Hz` Tiangong Newton environment (`sim_eval.py`).
+  1. Spin up `WAMPredictor` (`S1`) + `RealTimeChunkBuffer` + `UnifiedSonicPolicy` (`S0` loaded with `body_v5/final.pt`) inside the `50 Hz` Tiangong Newton environment (`sim_eval.py`).
   2. Execute 100 physics control steps (`2.0 s`, spanning 5 asynchronous RTC replans), verify all `43` joint torque/position commands remain finite and within hardware bounds, verify `predict_world` decodes valid `[224, 320, 3]` future & keyframe images, and verify `COMPLETED` state triggers cleanly when `task_done` crosses threshold.

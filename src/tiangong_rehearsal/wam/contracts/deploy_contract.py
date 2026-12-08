@@ -6,6 +6,8 @@ import re
 from tempfile import NamedTemporaryFile
 
 from ...tracking.asset import sha
+from ...tracking.config.task import BODY_V5_NECK_PREVIEW_STEPS
+from ..tokenizers.sonic_bridge import SonicBridge
 from ..reference import control_joints
 
 
@@ -16,21 +18,24 @@ class ContractMismatchError(ValueError):
 @dataclass(frozen=True)
 class DeployContract:
     sonic_body_checkpoint_sha256: str
-    head_hand_checkpoint_sha256: str
+    servo_bounds_sha256: str
     norm_stats_sha256: str
     drive_names: tuple[str, ...]
-    schema_version: int = 1
+    schema_version: int = 2
+    neck_preview_steps: int = BODY_V5_NECK_PREVIEW_STEPS
     control_hz: int = 50
     action_horizon: int = 50
     dt_ns: int = 20_000_000
     unified_sonic_checkpoint_sha256: str | None = None
 
     def __post_init__(self):
-        if (self.schema_version, self.control_hz, self.dt_ns) != (1, 50, 20_000_000) or self.action_horizon not in (
+        if (self.schema_version, self.control_hz, self.dt_ns) != (2, 50, 20_000_000) or self.action_horizon not in (
             50,
             80,
         ):
             raise ContractMismatchError("Unsupported deployment schema or control clock")
+        if self.neck_preview_steps != BODY_V5_NECK_PREVIEW_STEPS:
+            raise ContractMismatchError("Unexpected body_v5 neck preview")
         if tuple(self.drive_names) != control_joints():
             raise ContractMismatchError("Tiangong drive order differs")
         for key, value in asdict(self).items():
@@ -40,10 +45,10 @@ class DeployContract:
                 raise ContractMismatchError(f"Invalid {key}")
 
     @classmethod
-    def from_files(cls, body, head_hand, stats, unified=None):
+    def from_files(cls, body, stats, unified=None):
         return cls(
             sha(body),
-            sha(head_hand),
+            SonicBridge().bounds_sha256,
             sha(stats),
             control_joints(),
             unified_sonic_checkpoint_sha256=sha(unified) if unified else None,
@@ -55,10 +60,14 @@ class DeployContract:
                 raise ContractMismatchError(f"Mismatch in {key}")
 
     @classmethod
+    def from_dict(cls, data):
+        if data.get("schema_version") != 2:
+            raise ContractMismatchError("Deployment requires the 78D direct-servo action contract (v2)")
+        return cls(**(data | {"drive_names": tuple(data["drive_names"])}))
+
+    @classmethod
     def read(cls, path):
-        data = json.loads(Path(path).read_text())
-        data["drive_names"] = tuple(data["drive_names"])
-        return cls(**data)
+        return cls.from_dict(json.loads(Path(path).read_text()))
 
     def write(self, directory):
         directory = Path(directory)

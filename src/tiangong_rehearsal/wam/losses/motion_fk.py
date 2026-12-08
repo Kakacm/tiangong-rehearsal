@@ -47,7 +47,7 @@ def motion_loss(pred, batch, stats):
 def fk_consistency(action, motion, mask, sonic, bridge, stats):
     with torch.autocast(action.device.type, enabled=False):
         body = sonic.anchor.kin(action[..., :64].float().unflatten(-1, (2, 32)).contiguous())[..., 0, :29]
-        hh = bridge.radians(action[..., 64:]) if bridge.dim == 78 else bridge.tokenizer.decode(action[..., 64:])[0]
+        hh = bridge.radians(action[..., 64:])
         q = torch.cat((body, hh), -1)
         target = stats.denormalize("robot_motion", motion.float())[..., :43]
         return mean_valid(F.smooth_l1_loss(q, target, reduction="none"), mask)

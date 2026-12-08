@@ -47,10 +47,6 @@ def unpack(raw):
     return msgpack.unpackb(raw, raw=False, object_hook=decode)
 
 
-def peer_contract(data):
-    return DeployContract(**(data | {"drive_names": tuple(data["drive_names"])}))
-
-
 class WAMServer:
     def __init__(self, predictor, bound, actual):
         bound.verify(actual)
@@ -63,9 +59,7 @@ class WAMServer:
     @classmethod
     def from_checkpoint(cls, cfg, directory, device):
         s = load_sonic_config(cfg.sonic_config)
-        actual = DeployContract.from_files(
-            s.body_checkpoint, s.head_hand_checkpoint, cfg.data.norm_stats, s.unified_checkpoint
-        )
+        actual = DeployContract.from_files(s.body_checkpoint, cfg.data.norm_stats, s.unified_checkpoint)
         bound = DeployContract.read(Path(directory) / "deploy_contract.json")
         bound.verify(actual)
         stats = Normalization.read(cfg.data.norm_stats, bound.norm_stats_sha256)
@@ -74,16 +68,16 @@ class WAMServer:
         return cls(predictor, bound, actual)
 
     def handle(self, request):
-        self.contract.verify(peer_contract(request["contract"]))
+        self.contract.verify(DeployContract.from_dict(request["contract"]))
         mode = request["method"]
         if mode == "hello":
             return asdict(self.contract)
         dev = next(self.predictor.model.parameters()).device
-        prefix = request["prefix_104"].to(dev)
+        prefix = request["prefix_wire"].to(dev)
         mask = request["observation"]["rtc_mask"].to(dev)
-        if prefix.shape != (*mask.shape, 104):
+        if prefix.shape != (*mask.shape, self.predictor.bridge.dim):
             raise ValueError("Expected native SONIC prefix on the wire")
-        smooth = self.predictor.bridge.convert(prefix).masked_fill(~mask[..., None], 0.0)
+        smooth = self.predictor.bridge.from_wire(prefix).masked_fill(~mask[..., None], 0.0)
         obs = WAMObservationBatch(**request["observation"], rtc_prefix=smooth).to(dev)
         if mode == "warmup":
             self.predictor.predict_policy(obs)
@@ -95,19 +89,17 @@ class WAMServer:
             pkt = out.packet
             key = self.predictor.bridge.to_s0_packet(out.kf_motion[:, : self.predictor.bridge.dim])
             plan = WirePlan(
-                pkt.tokens,
-                pkt.head_hand_cmd_rad,
-                key.tokens,
-                key.head_hand_cmd_rad,
+                pkt.wire,
+                key.wire,
                 torch.stack((pkt.subtask_progress, pkt.episode_progress), -1),
                 torch.stack((pkt.subtask_done, pkt.task_done), -1),
             )
             return dict(anchor_ns=obs.anchor_ns.item(), plan=vars(plan), keyframe_rgb=out.keyframe_rgb)
         if mode == "world":
-            trunk = request["action_104"]
+            trunk = request["action_wire"]
             if trunk.shape != prefix.shape:
                 raise ValueError("World requests require a native SONIC trunk")
-            return vars(self.predictor.predict_world(obs, trunk))
+            return vars(self.predictor.predict_world(obs, self.predictor.bridge.from_wire(trunk.to(dev))))
         raise ValueError(f"Unknown inference method {mode}")
 
     def serve(self, endpoint, *, stop=None, ready=None, context=None):

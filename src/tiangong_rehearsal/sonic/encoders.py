@@ -1,4 +1,4 @@
-"""All non-robot branches predict the anchor's two pre-FSQ slots and a normalized servo pose."""
+"""All non-robot branches predict the anchor's two body pre-FSQ slots."""
 
 import torch
 from torch import nn
@@ -7,26 +7,22 @@ from ..tracking.models.sonic import block
 
 
 class MotionEncoder(nn.Module):
-    def __init__(self, dim, hand_dim, widths, hh_widths, steps):
+    def __init__(self, dim, widths, steps):
         super().__init__()
         self.steps = steps
         self.body = block(dim, 32, widths, time_in=steps, time_out=2)
-        self.hand = block(hand_dim, 14, hh_widths, time_in=steps)
 
-    def forward(self, motion, hands=None):
-        h = self.body(motion.contiguous())
-        command = None if hands is None else self.hand(hands.contiguous()).tanh()
-        return h, command
+    def forward(self, motion):
+        return self.body(motion.contiguous())
 
 
 def build_encoder(name, cfg):
-    dims = {
-        "human_ego": (cfg.human_dim, cfg.human_hand_dim, cfg.human_widths, 10),
-        "smpl": (cfg.smpl_dim, cfg.smpl_hand_dim, cfg.smpl_widths, 10),
-        "teleop": (cfg.teleop_dim, cfg.teleop_hand_dim, cfg.teleop_widths, cfg.teleop_steps),
-    }
-    dim, hand_dim, widths, steps = dims[name]
-    return MotionEncoder(dim, hand_dim, widths, cfg.hh_widths, steps)
+    dim, widths, steps = {
+        "human_ego": (cfg.human_dim, cfg.human_widths, 10),
+        "smpl": (cfg.smpl_dim, cfg.smpl_widths, 10),
+        "teleop": (cfg.teleop_dim, cfg.teleop_widths, cfg.teleop_steps),
+    }[name]
+    return MotionEncoder(dim, widths, steps)
 
 
 def heading(rotation):
@@ -56,21 +52,17 @@ def sensor_features(name, raw):
             hands = raw["controllers_world"].float().unbind(-3)
             controls = [_pose(hand, root_p, yaw) for hand in hands]
             curls = raw["finger_curls"].float()
-            return torch.cat((root_pose, *controls, curls), -1), torch.cat((raw["head_angles"].float(), curls), -1)
+            return torch.cat((root_pose, *controls, curls), -1)
         twist = raw["world_twist"].float()
         world_v, world_w = twist.split(3, -1)
         base = torch.cat((root_pose, world_v @ yaw, world_w @ yaw), -1)
         if name == "smpl":
             joints = raw["joint_rotations"].float()[..., :, :2].transpose(-2, -1).flatten(-3)
-            return torch.cat((base, joints), -1), raw.get("mano_features")
+            return torch.cat((base, joints), -1)
         wrists = raw["wrists_world_pose"].float()
         visible = raw["hand_visible"]
         wrist_poses = []
         for side in range(2):
             pose = _pose(wrists[..., side, :, :], root_p, yaw)
             wrist_poses.append(torch.where(visible[..., side, None], pose, 0.0))
-        body = torch.cat((base, *wrist_poses, visible.float()), -1)
-        local = (raw["hand_points_world"].float() - wrists[..., :3, 3].unsqueeze(-2)) @ wrists[..., :3, :3]
-        local = torch.where(visible[..., None, None], local, 0.0)
-        hands = torch.cat((raw["head_angles"].float(), local.flatten(-3)), -1)
-        return body, hands
+        return torch.cat((base, *wrist_poses, visible.float()), -1)

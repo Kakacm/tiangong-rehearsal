@@ -132,7 +132,6 @@ class WAMPredictor:
                         block.attn1.fuse_projections()
                     block.compile(fullgraph=True, dynamic=False, options={"triton.cudagraphs": False})
                 self.video.prepare_for_serving()
-                self.bridge.tokenizer.compile(fullgraph=True, dynamic=False, options={"triton.cudagraphs": False})
 
     def _observe(self, obs):
         obs.validate(self.model.cfg)
@@ -167,7 +166,8 @@ class WAMPredictor:
     @torch.inference_mode()
     def predict_world(self, obs, sonic_action_trunk, num_steps=4, *, generator=None):
         obs = self._observe(obs)
-        action = self.bridge.convert(sonic_action_trunk.to(obs.proprio))
+        action = sonic_action_trunk.to(obs.proprio)
+        self.bridge.validate(action)
         if action.shape != obs.rtc_prefix.shape:
             raise ValueError("World rollout requires a full action trunk on the control grid")
         x, y = self.denoiser.solve(obs, num_steps, action, generator)

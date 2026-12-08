@@ -2,6 +2,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from ...tracking.tasks.state import proprio_dim
+
 
 def mlp(inputs, hidden, outputs):
     return nn.Sequential(nn.Linear(inputs, hidden), nn.SiLU(), nn.Linear(hidden, outputs))
@@ -10,11 +12,13 @@ def mlp(inputs, hidden, outputs):
 class StateEncoder(nn.Module):
     def __init__(self, d, n):
         super().__init__()
-        self.project = mlp(10 * 121, d, n * d)
+        self.body_dim = proprio_dim(29)
+        self.project = mlp(10 * self.body_dim + 28, d, n * d)
         self.n = n
 
     def forward(self, x):
-        return self.project(x.flatten(1)).unflatten(-1, (self.n, -1))
+        state = torch.cat((x[..., : self.body_dim].flatten(1), x[:, -1, self.body_dim :]), -1)
+        return self.project(state).unflatten(-1, (self.n, -1))
 
 
 class KeyframeHead(nn.Module):

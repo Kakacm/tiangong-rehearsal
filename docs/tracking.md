@@ -77,9 +77,9 @@
 
 ### 身体策略读取头、手的状态
 
-`body_v5` 继承 `BodyV4` 并使用独立的冻结头手 tokenizer。每个控制步，颈部和双手跟随解码得到的 14 路目标。身体策略读取 40 维头手 token，以及最近十帧实际颈部和手指的角度（相对中立位）和角速度（乘 0.1）。本体历史每帧为 121 维。策略输出 29 路身体动作，仍用 v3 的奖励追踪双腕和相机系四个指尖。头手 token 在进入控制器前停止梯度，critic 和世界模型继续使用原有的 43 轴状态。[控制器](../src/tiangong_rehearsal/tracking/models/sonic.py) · [观测](../src/tiangong_rehearsal/tracking/tasks/state.py)
+`body_v5` 的身体控制器读取 64 维身体 FSQ、十帧 93 维身体本体状态，以及当前帧头手的 14 个相对中立位角度和 14 个缩放角速度，共 1,022 维，输出 29 路身体动作。每个控制步，手指跟踪下一帧参考角，颈部从该帧再预览 40 ms。训练和部署共用这条取帧规则。[控制器](../src/tiangong_rehearsal/tracking/models/sonic.py) · [伺服目标](../src/tiangong_rehearsal/tracking/mdp/actions.py)
 
-训练默认从零初始化身体策略、critic 和世界模型，仅载入已监督训练的 `head_hand.pt`。指定 `--warm-start` 时也可从相同网络宽度的 v3 检查点微调。控制器第一层的 320 个新输入列从零开始，热启动时原有输入列逐元素复制。课程按本阶段迭代数计时，前 3,000 轮把漂移上限从 1.0 m 收紧到 0.5 m，推力从 0.5 倍线性升至原值。[预设](../src/tiangong_rehearsal/tracking/config/presets.py) · [检查点](../src/tiangong_rehearsal/tracking/runners/checkpoints.py)
+训练默认从零初始化身体策略、critic 和世界模型。热启动可使用相同网络宽度的 v3 或旧版 v5。v3 初始化新增的 28 列为零，旧版 v5 保留身体列和最近一帧头手实测列。课程按本阶段迭代数计时，前 3,000 轮把漂移上限从 1.0 m 收紧到 0.5 m，推力从 0.5 倍线性升至原值。[预设](../src/tiangong_rehearsal/tracking/config/presets.py) · [检查点](../src/tiangong_rehearsal/tracking/runners/checkpoints.py)
 
 在 v3 第 2,000 轮检查点抽取 48 段共 2,304 个窗口，旧身体编码器只输出一个 token。量化前的绝对值范围为 11.3 到 34.3，浮点数下直接对饱和的 tanh 反传会得到零。v5 身体编码器沿用 FSQ 库的前向输出，反传用等价的指数公式计算 tanh 导数。该计算保留微小梯度，旧检查点上不同动作能否重新得到不同 token 仍需另行实测。[量化计算](../src/tiangong_rehearsal/tracking/models/sonic.py)
 
@@ -91,7 +91,7 @@ SuperMimic 先将物理转移写入回放，再用连续 8 个状态拟合 7 次
 | --- | --- |
 | 测头手闭环滞后和误差分解 | `python -m tiangong_rehearsal.tracking.evaluate_corpus --run runs/tracking/body_v3_eval/model --out /tmp/hh_eval --head-hand decoder:data/tracking/head_hand/tokenizer_v1/head_hand.pt --roles eval_split --sample 32 --max-seconds 12 --gpus 1`，可追加 `--set task.servo.hand.rate_limit=2.2685` |
 | 离线训练头手 token 并对比基线 | `python -m tiangong_rehearsal.tracking.head_hand.train --out data/tracking/head_hand/tokenizer_v1 --exclude-setup runs/tracking/body_v3_eval/model/setup.json` |
-| 从零训练带头手条件的身体策略 | `python -m tiangong_rehearsal.tracking.train --preset body_v5 --method sm --out runs/tracking/v5`。可用 `--set 'task.action.head_hand_checkpoint="/path/to/head_hand.pt"'` 指定冻结权重。 |
+| 从零训练带头手条件的身体策略 | `python -m tiangong_rehearsal.tracking.train --preset body_v5 --method sm --out runs/tracking/v5`。 |
 | 训练身体课程 | `python -m tiangong_rehearsal.tracking.train --preset body_v4 --method sm --out runs/tracking/v4` |
 | 构建参考缓存、拟合并确认手角 | `python -m tiangong_rehearsal.tracking.calibration.data`、`python -m tiangong_rehearsal.tracking.calibration.hands --help` |
 | 训练前软硬件检查、生成服务器传输清单 | `bash scripts/server_check.sh --help`、`python -m tiangong_rehearsal.tracking.tools.prepare_server --help` |
