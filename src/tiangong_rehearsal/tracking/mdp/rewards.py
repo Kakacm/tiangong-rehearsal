@@ -31,9 +31,9 @@ def body_position(ctx, scale):
     return match((ctx.now["bp"] - target).square().sum(-1).mean(-1), scale)
 
 
-def body_orientation(ctx, scale):
+def body_orientation(ctx, scale, kind="gaussian"):
     target = ctx.yaw.unsqueeze(-3) @ ctx.ref["br"][ctx.next_frame]
-    return match(rot.rot_angle_sq(ctx.now["br"], target).mean(-1), scale)
+    return match(rot.rot_angle_sq(ctx.now["br"], target).mean(-1), scale, kind)
 
 
 def body_velocity(ctx, scale):
@@ -100,13 +100,13 @@ def camera_fingertips(ctx, scale, kind="gaussian", per_hand=False):
     return match(ctx.tip_error_sq, scale, kind).mean((-1, -2))
 
 
-def wrist_position(ctx, scale):
-    return match(ctx.wrist_errors[0], scale).mean(-1)
+def wrist_position(ctx, scale, kind="gaussian"):
+    return match(ctx.wrist_errors[0], scale, kind).mean(-1)
 
 
-def wrist_orientation(ctx, scale):
+def wrist_orientation(ctx, scale, kind="gaussian"):
     _, R, target = ctx.wrist_errors
-    return match(wrist_angle_sq(R, target), scale).mean(-1)
+    return match(wrist_angle_sq(R, target), scale, kind).mean(-1)
 
 
 def joint_group(ctx, axes, scale, kind="gaussian", mean=True):
@@ -165,7 +165,7 @@ def sagittal_difference(joints):
 
 
 def bilateral_stance(ctx, share_tolerance, share_scale, lift_tolerance, lift_scale,
-                     angle_tolerance, angle_scale):
+                     angle_tolerance, angle_scale, max_cost=None):
     target = ctx.ref["support"][ctx.next_frame]
     measured = ctx.now["support"]
     active = reference_double_support(ctx.ref, ctx.next_frame, ctx.task.env.meta["floor_z"])
@@ -177,4 +177,6 @@ def bilateral_stance(ctx, share_tolerance, share_scale, lift_tolerance, lift_sca
     cost = torch.hypot(torch.ones_like(lateral), lateral / share_scale) - 1
     cost += torch.hypot(torch.ones_like(lift), lift / lift_scale) - 1
     cost += torch.hypot(torch.ones_like(bend), bend / angle_scale) - 1
+    if max_cost is not None:
+        cost = max_cost * torch.tanh(cost / max_cost)
     return torch.where(active, -cost, 0.)

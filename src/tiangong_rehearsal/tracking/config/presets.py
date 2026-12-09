@@ -130,12 +130,42 @@ class BodyV4(BodyV3):
     observations: ObservationCfg = field(default_factory=lambda: ObservationCfg(True, 1.5))
 
 
+def standing_v5():
+    """Heavy-tailed upper-body/fingertip tracking with bounded bilateral stance."""
+    terms = body_common() | standing_v3() | planted()
+    terms.update({
+        "body_orientation": term(r.body_orientation, 0.5, scale=0.4),
+        "body_orientation_coarse": term(r.body_orientation, 0.5, scale=0.8, kind="cauchy"),
+        "arm_body_position": term(r.fixed_world_positions, 1.0, start=3, stop=7, scale=0.25),
+        "wrist_position": term(r.wrist_position, 0.75, scale=0.03),
+        "wrist_position_coarse": term(r.wrist_position, 0.75, scale=0.20, kind="cauchy"),
+        "wrist_orientation": term(r.wrist_orientation, 0.5, scale=0.25),
+        "wrist_orientation_coarse": term(r.wrist_orientation, 0.5, scale=0.80, kind="cauchy"),
+        "left_arm": term(r.joint_group, 0.4, axes=[15, 22], scale=0.10),
+        "left_arm_coarse": term(r.joint_group, 0.4, axes=[15, 22], scale=0.50, kind="cauchy"),
+        "right_arm": term(r.joint_group, 0.4, axes=[22, 29], scale=0.10),
+        "right_arm_coarse": term(r.joint_group, 0.4, axes=[22, 29], scale=0.50, kind="cauchy"),
+        "fingertips_camera": term(r.camera_fingertips, 1.0, scale=0.020, per_hand=True),
+        "fingertips_camera_medium": term(r.camera_fingertips, 1.0, scale=0.06, kind="cauchy", per_hand=True),
+        "fingertips_camera_coarse": term(r.camera_fingertips, 1.0, scale=0.25, kind="cauchy", per_hand=True),
+        "bilateral_stance": penalty(
+            r.bilateral_stance,
+            0.5,
+            share_tolerance=0.12,
+            share_scale=0.15,
+            lift_tolerance=0.008,
+            lift_scale=0.025,
+            angle_tolerance=0.05236,
+            angle_scale=0.15,
+            max_cost=1.0,
+        ),
+    })
+    return terms
+
+
 @dataclass(eq=False)
 class BodyV5(BodyV4):
-    rewards: dict = field(default_factory=lambda: body_common() | standing_v3() | planted() | {
-        "bilateral_stance": penalty(r.bilateral_stance, 1.0, share_tolerance=0.12, share_scale=0.15,
-                                    lift_tolerance=0.008, lift_scale=0.025, angle_tolerance=0.05236, angle_scale=0.15),
-    })
+    rewards: dict = field(default_factory=standing_v5)
     action: ActionCfg = field(default_factory=lambda: ActionCfg("body", neck_preview_steps=BODY_V5_NECK_PREVIEW_STEPS))
     observations: ObservationCfg = field(default_factory=lambda: ObservationCfg(True, 1.5, head_hand_conditioning=True, current_head_hand_state=True))
     curriculum: CurriculumCfg = field(default_factory=lambda: CurriculumCfg(
