@@ -134,6 +134,7 @@ class TrackingEnv:
         self.lo, self.hi = torch.as_tensor(limits.T, device=self.device, dtype=torch.float32)
         self.effort = torch.tensor([self.meta["parameters"][n]["effort_limit_sim"] for n in self.drives],
                                    device=self.device)
+        self.contact_dt = cfg.dt
         self._init_contact_meter()
 
     def _set_head_hand_gains(self):
@@ -163,7 +164,6 @@ class TrackingEnv:
         tag = {name: i + 1 for i, name in enumerate(names)}
         self.support_geom = torch.tensor([tag.get(name, 0) for name in labels], device=self.device)
         self.foot_impulse = torch.zeros((self.count, 2), device=self.device)
-        self.contact_dt = float(self.solver.mjw_model.opt.timestep.numpy().reshape(-1)[0])
         self.nominal_support_ns = float(self.mj.body_mass.sum() * abs(self.mj.opt.gravity[2]) * 4 * self.contact_dt)
         self.contact_ids = wp.from_torch(torch.arange(self.solver.mjw_data.contact.geom.shape[0],
                                            device=self.device, dtype=torch.int32))
