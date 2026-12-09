@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 from scipy.ndimage import median_filter, uniform_filter1d
 from scipy.spatial.transform import Rotation
@@ -40,27 +41,49 @@ class Recording:
 def read_episode(shard, episode):
     shard = Path(shard).resolve()
     info, row, path, cameras = episode_files(shard, episode, calibration=True)
-    names = pq.ParquetFile(path).schema_arrow.names
-    fields = ["frame_index", "timestamp", "observation.state.camera_rotation", "observation.state.camera_position"]
-    ids = [k for k in ("collector_id", "scene_id") if k in names]
-    hands = [f"observation.state.hand_{s}_cam" for s in SIDES]
-    masks = [f"{s}_hand_mask" for s in SIDES]
-    t = pq.read_table(path, columns=fields+hands+masks+ids, filters=[("episode_index", "=", episode)]).sort_by("frame_index")
-    index = t[fields[0]].to_numpy().astype(np.int64)
-    ts = t[fields[1]].to_numpy().astype(float)
+    cols = recording_columns(pq.ParquetFile(path).schema_arrow.names)
+    table = pq.read_table(path, columns=cols, filters=[("episode_index", "=", episode)])
+    return recording_from_table(shard, episode, info, row, cameras, table)
+
+
+def recording_columns(names):
+    return ["frame_index", "timestamp", "observation.state.camera_rotation", "observation.state.camera_position",
+            *(f"observation.state.hand_{side}_cam" for side in SIDES),
+            *(f"{side}_hand_mask" for side in SIDES), *(k for k in ("collector_id", "scene_id") if k in names)]
+
+
+def _vectors(column, width):
+    if not pa.types.is_fixed_size_list(column.type) or column.type.list_size != width:
+        return frame_vectors(column.to_pylist(), width)
+    parts = []
+    for chunk in column.chunks:
+        elements = chunk.values.slice(chunk.offset * width, len(chunk) * width)
+        part = elements.to_numpy(zero_copy_only=False).astype(float).reshape(-1, width)
+        if chunk.null_count:
+            part[chunk.is_null().to_numpy(zero_copy_only=False)] = np.nan
+        parts.append(part)
+    return np.concatenate(parts) if parts else np.empty((0, width))
+
+
+def recording_from_table(shard, episode, info, row, cameras, table):
+    t = table.sort_by("frame_index")
+    ids = [k for k in ("collector_id", "scene_id") if k in t.column_names]
+    index = t["frame_index"].to_numpy().astype(np.int64)
+    ts = t["timestamp"].to_numpy().astype(float)
     if not len(t) or len(t) != row["length"] or np.any(np.diff(index) != 1) or not np.isfinite(ts).all():
         raise ValueError("v01 requires a complete, contiguous episode and a finite source clock")
     ns = np.rint(ts*1e9).astype(np.int64)
     if info["fps"] != 30 or np.any(np.diff(ns) <= 0):
         raise ValueError("expected an increasing 30 Hz Human-1M clock")
-    quat = frame_vectors(t[fields[2]].to_pylist(), 4)
+    quat = _vectors(t["observation.state.camera_rotation"], 4)
     good = np.isfinite(quat).all(1) & (np.linalg.norm(quat, axis=1) > 1e-6)
     rot = np.full((len(t), 3, 3), np.nan)
     if good.any():
         rot[good] = Rotation.from_quat(quat[good]).as_matrix()
-    pos = frame_vectors(t[fields[3]].to_pylist(), 3)
-    points = np.stack([frame_vectors(t[k].to_pylist(), 63).reshape(-1, 21, 3) for k in hands], axis=1)
-    valid = np.column_stack([t[k].to_numpy() == 1 for k in masks])
+    pos = _vectors(t["observation.state.camera_position"], 3)
+    points = np.stack([_vectors(t[f"observation.state.hand_{side}_cam"], 63).reshape(-1, 21, 3)
+                       for side in SIDES], axis=1)
+    valid = np.column_stack([t[f"{side}_hand_mask"].to_numpy() == 1 for side in SIDES])
     valid &= np.isfinite(points).all(axis=(2, 3)) & (np.ptp(points, axis=2).max(axis=-1) > 1e-7)
     video = None
     for cam in cameras:

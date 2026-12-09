@@ -1,7 +1,7 @@
 """Five-joint camera IK on a planted Tiangong, before either arm is solved."""
 import mujoco as mj
 import numpy as np
-from scipy.optimize import least_squares, linprog
+from scipy.optimize import least_squares
 from scipy import sparse
 from scipy.spatial.transform import Rotation
 
@@ -9,6 +9,7 @@ from .fingertips import cross_matrix
 from .head import CAMERA, NECK, camera_path
 from .head_waist import two_way_track
 from .segments import registration
+from .temporal import linear_projection
 from .chest import ChestGeometry
 from .joint_rates import rated_speeds
 
@@ -66,8 +67,8 @@ def acceleration_track(times, path, bounds, speeds, accelerations, minimum=None)
                 np.max(np.abs(velocity @ target)) <= speeds[j]+1e-10 and np.all(target >= floor)):
             continue
         rhs = np.r_[np.full(2*(n-1),speeds[j]),np.full(2*(n-2),accelerations[j]),target,-target]
-        fit = linprog(np.r_[np.zeros(n),np.ones(n)], A_ub=matrix,b_ub=rhs,
-                      bounds=list(zip(floor,np.full(n,bounds[j,1])))+[(0,None)]*n,method="highs")
+        fit = linear_projection(np.r_[np.zeros(n),np.ones(n)], A_ub=matrix,b_ub=rhs,
+                      bounds=list(zip(floor,np.full(n,bounds[j,1])))+[(0,None)]*n)
         if not fit.success:
             raise ValueError(f"camera acceleration fit failed: {fit.message}")
         result[:,j] = fit.x[:n]

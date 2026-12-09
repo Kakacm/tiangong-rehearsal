@@ -1,7 +1,10 @@
 """Offline temporal regularization and replay diagnostics for the two-stage retargeter."""
+import warnings
+
 import mujoco as mj
 import numpy as np
 from scipy import sparse
+from scipy.optimize import OptimizeWarning, linprog
 from scipy.sparse.linalg import spsolve
 from scipy.spatial.transform import Rotation
 
@@ -14,6 +17,14 @@ from .kinematics import SIDES, fk
 # Singular values below the reporting threshold indicate poor conditioning at this scale.
 ARM_LENGTH_SCALE_M = 0.32
 NEAR_SINGULAR = 0.02
+
+
+def linear_projection(cost, *, A_ub, b_ub, bounds):
+    """Use one HiGHS thread per episode worker for both camera and actuator fits."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "Unrecognized options detected.*threads", OptimizeWarning)
+        return linprog(cost, A_ub=A_ub, b_ub=b_ub, bounds=bounds,
+                       method="highs", options={"threads": 1})
 
 
 def time_penalty(times, velocity, acceleration):

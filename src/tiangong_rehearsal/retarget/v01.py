@@ -12,12 +12,14 @@ from time import perf_counter
 import numpy as np
 
 from .. import paths
+from .balance import balance_qpos
 from .camera_chain import (CameraChain, LEAN_WEIGHT, POSITION_WEIGHT, ROLL_WEIGHT, YAW_WEIGHT, SMOOTH_TIME_S,
                            WAIST_RANGE, WAIST_ACCEL_DEG_S2)
 from .groot2 import fit_hands
 from .continuous_arms import solve as solve_continuous_arms
 from .head import DEFAULT_NECK_URDF, HEAD_PITCH_POSITIVE, NECK, articulated_model, head_settings
-from .joint_rates import rated_speeds
+from .joint_rates import FINGER_URDF, finger_speeds, rated_speeds
+from .motion_limits import PROFILE, bounded_motion
 from .inputs import Targets, hands_in_world
 from .pipeline import Rig, WAIST_AXES, save
 from .segments import MOTION_LIMITS, gravity_check, motion_check, read_episode, stance_segments
@@ -77,8 +79,18 @@ def configuration(base, args, dex, threads):
     if dex:
         cfg["sew_code_hashes"] = {p: file_hash(dex/"general_motion_retargeting"/p)
                                   for p in ("evt2_sew_ik.py", "stereo_sew.py")}
+    version = "v0.1-r3.3"
+    acceleration = getattr(args, "arm_acceleration_rad_s2", None)
+    if acceleration is not None:
+        if not np.isfinite(acceleration) or acceleration <= 0.:
+            raise ValueError("arm acceleration must be positive and finite")
+        version = "v0.1-r4"
+        cfg.update(motion_profile=PROFILE, arm_acceleration_rad_s2=acceleration, control_hz=50,
+                   finger_speed_rad_s=finger_speeds().tolist(), finger_velocity_source_sha256=file_hash(FINGER_URDF),
+                   tip_acceptance="more_than_half_observed_within_10mm", tip_outlier_mm=20.)
+        del cfg["tip_p95_mm"], cfg["frame_tip_mm"]
     return cfg, dict(config_sha256=json_hash(cfg), code_version=json_hash({p.name:file_hash(p) for p in sorted(root.glob("*.py"))}),
-                     spec_version="v0.1-r3.3", thread_settings=threads), urdf, bounds, origins
+                     spec_version=version, thread_settings=threads), urdf, bounds, origins
 
 
 def solve_segment(rec, a, b, chain, dex, folder, common, *, video_clock=None):
@@ -103,11 +115,22 @@ def solve_segment(rec, a, b, chain, dex, folder, common, *, video_clock=None):
                                                    chain.chest,chain.arm_rates,sew)
     fixed = np.setdiff1d(np.arange(chain.rig.model.nq), np.concatenate([l.arm_q for l in chain.rig.limbs]))
     np.testing.assert_array_equal(q[:, fixed], hand[:, fixed])
+    temporal_metrics, temporal_info = {}, {}
+    profile = common.get("motion_profile")
+    if profile == PROFILE:
+        q, temporal_metrics, control_peak = bounded_motion(
+            chain.rig, q, clock, chain.arm_rates, common["finger_speed_rad_s"], common["arm_acceleration_rad_s2"])
+        temporal_metrics["joint_jump_before_dynamics"] = jump
+        temporal_info["control_arm_acceleration_peak_rad_s2"] = control_peak
     arms_end = perf_counter()
+    q, _, balance_info = balance_qpos(chain.rig.model, q)
     robot, tips, metrics = replay(chain, q, human, k, valid, targets.valid, goals, sew, times)
-    metrics.update(joint_jump=jump,jump_before_retry=before_retry)
+    if profile == PROFILE:
+        jump = (metrics["arm_speed_ratio"] > .5+1.e-7).any(axis=(1,2))
+    metrics.update(joint_jump=jump,jump_before_retry=before_retry, **temporal_metrics)
     np.testing.assert_allclose(camera, robot, rtol=0., atol=1e-12)
-    human_ok, robot_ok, reasons, gate = v01_gate(valid, targets.valid, np.isfinite(human).all(axis=(1,2)), metrics)
+    human_ok, robot_ok, reasons, gate = v01_gate(valid, targets.valid, np.isfinite(human).all(axis=(1,2)), metrics,
+                                                 motion_profile=profile)
     gate["usable_fraction_of_raw"] = gate["usable_frames"]/len(rec.frame_index)
     diagnostic = common["diagnostic_only"]
     diagnostic_fields = {"diagnostic_frame_ok": robot_ok.copy()} if diagnostic else {}
@@ -131,7 +154,7 @@ def solve_segment(rec, a, b, chain, dex, folder, common, *, video_clock=None):
          metadata_json=json.dumps(meta, ensure_ascii=False, allow_nan=False), **video_arrays, **diagnostic_fields,
          **{"metric_"+k:v for k,v in metrics.items()})
     finished = perf_counter()
-    return dict(**span, **video_meta, archive=arc.relative_to(folder.parent).as_posix(), archive_sha256=file_hash(arc),
+    return dict(**span, **video_meta, **temporal_info, archive=arc.relative_to(folder.parent).as_posix(), archive_sha256=file_hash(arc),
                 targets_sha256=targets.fingerprint(), **{"diagnostic_gate" if diagnostic else "training_gate": gate},
                 metrics=summary,
                 sew_status=dict(Counter(sew.ravel().tolist())), min_com_margin_mm=float(metrics["com_margin_mm"].min()),
@@ -139,7 +162,7 @@ def solve_segment(rec, a, b, chain, dex, folder, common, *, video_clock=None):
                                    replay_and_save=finished-arms_end))
 
 
-def run_v01(args, *, recording=None):
+def run_v01(args, *, recording=None, video_clock=None):
     start = perf_counter()
     rec = recording if recording is not None else read_episode(args.shard, args.episode)
     if recording is not None and (rec.meta["shard"] != str(Path(args.shard).resolve())
@@ -180,14 +203,17 @@ def run_v01(args, *, recording=None):
         cfg, common, urdf, bounds, origins = configuration(base, args, dex, threads)
         common.update(format=FORMAT, input_sha256=rec.fingerprint(), diagnostic_only=args.diagnostic_only,
                       worker_count=int(os.environ.get("RETARGET_WORKERS", 1)))
+        if cfg.get("motion_profile"):
+            common.update({k:cfg[k] for k in ("motion_profile", "finger_speed_rad_s", "arm_acceleration_rad_s2")})
         run_id = json_hash(common)[:20]
         data_dir = folder/run_id
         data_dir.mkdir(exist_ok=True)
         segments = []
         model_info = {}
         if spans:
-            clock = (episode_clock(rec.meta,rec.frame_index[0])
-                     if Path(rec.meta["head_video"]["path"]).is_file() else None)
+            clock = video_clock
+            if clock is None and Path(rec.meta["head_video"]["path"]).is_file():
+                clock = episode_clock(rec.meta,rec.frame_index[0])
             rig, neck_speed = articulated_model(base, urdf, data_dir/"robot_head.xml", root_lift_m=0., neck_limits_rad=bounds)
             chain = CameraChain(rig, neck_speed)
             model_info = dict(model=(data_dir/"robot_head.xml").relative_to(folder).as_posix(), model_sha256=rig.model_hash,

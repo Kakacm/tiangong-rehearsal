@@ -72,13 +72,24 @@ V01_REASONS = {name: 1 << i for i, name in enumerate((
     "collision", "joint_limit", "suspected_hand_swap", "degenerate_hand", "joint_jump"))}
 
 
-def v01_gate(valid, fit_valid, camera_valid, metrics):
+def v01_gate(valid, fit_valid, camera_valid, metrics, *, motion_profile=None):
     """Evaluate the whole observed tip distribution before applying any frame masks."""
     tips = metrics["tip_camera_mm"]
-    observed = tips[valid]
+    from .motion_limits import PROFILE
+    if motion_profile not in (None, PROFILE):
+        raise ValueError(f"Unknown motion profile {motion_profile}")
+    bounded = motion_profile == PROFILE
+    observed = tips[valid & fit_valid] if bounded else tips[valid]
     finite = np.isfinite(observed).all()
     p95 = float(np.percentile(observed, 95)) if len(observed) and finite else None
-    accepted = p95 is not None and p95 <= 5.
+    p95_ok = p95 is not None and p95 <= 5.
+    accepted = p95_ok
+    quality = {}
+    if bounded:
+        counts = {str(mm):int(np.sum(observed<=mm)) for mm in (1, 5, 10, 20)}
+        accepted = bool(finite and observed.size and 2*counts["10"]>observed.size)
+        quality = dict(segment_quality_ok=accepted, tip_counts_within_mm=counts,
+                       frames_with_tip_over_20mm=int(((tips>20.) & (valid & fit_valid)[:,:,None]).any(axis=(1,2)).sum()))
     hand_ok = valid.any(axis=1) & camera_valid
     failures = dict(no_hand=~valid.any(axis=1), camera_invalid=~camera_valid,
                     fingertip=((tips > 20.) & valid[:, :, None]).any(axis=(1, 2)),
@@ -93,11 +104,16 @@ def v01_gate(valid, fit_valid, camera_valid, metrics):
         if not np.isfinite(rates).all() or rates.max() > 1.+1e-7:
             raise ValueError("invalid exported arm velocity ratio")
         failures["joint_jump"] = metrics["joint_jump"] | (rates > .5+1e-7).any(axis=(1,2))
+    if bounded:
+        failures["fingertip"] = np.zeros(len(valid), dtype=bool)
+        finger_rates = metrics["finger_speed_ratio"]
+        if not np.isfinite(finger_rates).all() or finger_rates.max() > 1.+2.e-6:
+            raise ValueError("Exported fingers exceed the rated drive speed")
     reasons = np.zeros(len(valid), np.uint16)
     for k, bad in failures.items():
         reasons[bad] |= V01_REASONS[k]
     usable = (reasons == 0) & accepted
-    return hand_ok, usable, reasons, dict(segment_p95_ok=accepted, p95_mm=p95,
+    return hand_ok, usable, reasons, dict(segment_p95_ok=p95_ok, p95_mm=p95, **quality,
               max_mm=float(observed.max()) if len(observed) and finite else None,
               valid_tip_observations=int(observed.size), tip_mask_fraction=float(failures["fingertip"].mean()),
               individually_usable_frames=int((reasons == 0).sum()), usable_frames=int(usable.sum()),
