@@ -9,7 +9,7 @@ from test_tracking_token_probe import Held
 @pytest.mark.parametrize("quantized", [False, True])
 def test_slot_norm_shapes_gradients_and_constant_reference(quantized):
     torch.manual_seed(7)
-    model = BodySonic(quantized, True, "layernorm")
+    model = BodySonic(quantized, True, token_norm="layernorm")
     h = torch.randn(5, 2, 32, requires_grad=True)
     normalized = model.quantizer_input(h)
     torch.testing.assert_close(normalized.mean(-1), torch.zeros(5, 2), atol=1e-6, rtol=0)
