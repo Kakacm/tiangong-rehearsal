@@ -159,13 +159,22 @@ def reference_double_support(ref, frame, floor):
     return ((heights - floor).abs().amax(-1) <= 0.025) & (delta.square().sum(-1).amax(-1) <= (0.12 * DT)**2)
 
 
-def bilateral_stance(ctx, share_tolerance, share_scale, lift_tolerance, lift_scale):
+def sagittal_difference(joints):
+    """Left minus right hip, knee and ankle pitch (both sides use the same pitch axis)."""
+    return joints[..., [0, 3, 4]] - joints[..., [6, 9, 10]]
+
+
+def bilateral_stance(ctx, share_tolerance, share_scale, lift_tolerance, lift_scale,
+                     angle_tolerance, angle_scale):
     target = ctx.ref["support"][ctx.next_frame]
     measured = ctx.now["support"]
     active = reference_double_support(ctx.ref, ctx.next_frame, ctx.task.env.meta["floor_z"])
     # Allow the reference's own weight shift while both feet should stay planted.
     lateral = ((measured[..., 2] - target[..., 2].clamp(0.30, 0.70)).abs() - share_tolerance).relu()
     lift = ((measured[..., :2] - target[..., :2]).amax(-1) - lift_tolerance).relu()
+    angle = sagittal_difference(ctx.split.joint_pos) - sagittal_difference(ctx.target_joints)
+    bend = (angle.abs().amax(-1) - angle_tolerance).relu()
     cost = torch.hypot(torch.ones_like(lateral), lateral / share_scale) - 1
     cost += torch.hypot(torch.ones_like(lift), lift / lift_scale) - 1
+    cost += torch.hypot(torch.ones_like(bend), bend / angle_scale) - 1
     return torch.where(active, -cost, 0.)

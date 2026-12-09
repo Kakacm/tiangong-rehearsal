@@ -37,13 +37,20 @@ def test_standing_cost_and_gradient_only_for_reference_double_support():
     now = target[frame].clone()
     now[:, 2] += torch.tensor([0., -.40, .40, 0., .40, .40])
     now[3, 1] = 0.06
+    q = torch.zeros(len(frame), 43)
     ctx = SimpleNamespace(ref={"support": target, "bp": bp}, next_frame=frame,
+                          split=SimpleNamespace(joint_pos=q), target_joints=q.clone(),
                           now={"support": now.requires_grad_()}, task=SimpleNamespace(env=SimpleNamespace(meta={"floor_z": 0.})))
     assert "bilateral_stance" not in BodyV4().rewards
     score = bilateral_stance(ctx, **BodyV5().rewards["bilateral_stance"].params)
     assert score[0] == score[4] == score[5] == 0
     assert score[1].item() == pytest.approx(score[2].item())
     assert score[1] < 0 and score[3] < 0
+    q[0, 3] = q[5, 9] = 0.3
+    assert bilateral_stance(ctx, **BodyV5().rewards["bilateral_stance"].params)[0] < 0
+    assert bilateral_stance(ctx, **BodyV5().rewards["bilateral_stance"].params)[5] == 0
+    ctx.target_joints[0, 3] = 0.3
+    assert bilateral_stance(ctx, **BodyV5().rewards["bilateral_stance"].params)[0] == 0
     score.sum().backward()
     assert torch.isfinite(now.grad).all()
     assert now.grad[1, 2] > 0 > now.grad[2, 2] and now.grad[3, 1] < 0

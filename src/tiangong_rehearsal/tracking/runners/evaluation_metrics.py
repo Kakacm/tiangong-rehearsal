@@ -7,7 +7,7 @@ import torch
 
 from .hand_metrics import visibility_metrics
 from ..config.terms import TerminationCfg
-from ..mdp.rewards import reference_double_support
+from ..mdp.rewards import reference_double_support, sagittal_difference
 from ..tasks.rewards import (
     aligned_body_positions,
     fall_margins,
@@ -52,6 +52,17 @@ def support_summary(impulses, eligible, nominal):
     }
 
 
+def sagittal_summary(degrees, eligible):
+    samples = degrees[eligible]
+    return {
+        name: {
+            "mean_signed_deg": float(column.mean()) if column.size else None,
+            "p95_abs_deg": float(np.percentile(np.abs(column), 95)) if column.size else None,
+        }
+        for name, column in zip(("hip_pitch", "knee_pitch", "ankle_pitch"), samples.T)
+    }
+
+
 class EvaluationMetrics:
     def __init__(self, bank, initial_xy, quality=False, encoders=("robot", "human"), terminations=None):
         self.terminations = terminations if terminations is not None else TerminationCfg()
@@ -93,6 +104,8 @@ class EvaluationMetrics:
             self.nominal_support_ns = nominal
             series["foot_impulse"].append(foot_impulse.clone())
             series["reference_stance"].append(reference_double_support(ref, frame, floor))
+            leg_error = sagittal_difference(joints) - sagittal_difference(ref["q"][frame])
+            series["leg_asymmetry_deg"].append(torch.rad2deg(leg_error))
         series["alive"].append(alive.clone())
         series["impulse"].append(contact.amax(-1))
         series["drift"].append(torch.linalg.vector_norm(state[:, :2] - self.initial_xy, dim=-1) * 1000)
@@ -152,6 +165,8 @@ class EvaluationMetrics:
         if "foot_impulse" in data:
             row["foot_support"] = support_summary(data["foot_impulse"][:, lane],
                 valid & data["reference_stance"][:, lane], self.nominal_support_ns)
+            row["leg_asymmetry"] = sagittal_summary(data["leg_asymmetry_deg"][:, lane],
+                                                   valid & data["reference_stance"][:, lane])
         if "wrist" in data:
             for key, points in (("camera", tips), ("wrist", data["wrist"][:, lane])):
                 row[f"{key}_tip_p95_mm"] = dict(
@@ -201,6 +216,7 @@ class EvaluationMetrics:
                 eligible = data["alive"][:, lanes] & data["reference_stance"][:, lanes]
                 result[branch]["foot_support"] = support_summary(
                     data["foot_impulse"][:, lanes], eligible, self.nominal_support_ns)
+                result[branch]["leg_asymmetry"] = sagittal_summary(data["leg_asymmetry_deg"][:, lanes], eligible)
             if self.quality:
                 active = data["alive"][:, lanes]
                 drift = np.where(active, data["drift"][:, lanes], np.nan)

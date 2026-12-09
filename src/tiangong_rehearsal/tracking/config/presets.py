@@ -134,7 +134,7 @@ class BodyV4(BodyV3):
 class BodyV5(BodyV4):
     rewards: dict = field(default_factory=lambda: body_common() | standing_v3() | planted() | {
         "bilateral_stance": penalty(r.bilateral_stance, 1.0, share_tolerance=0.12, share_scale=0.15,
-                                    lift_tolerance=0.008, lift_scale=0.025),
+                                    lift_tolerance=0.008, lift_scale=0.025, angle_tolerance=0.05236, angle_scale=0.15),
     })
     action: ActionCfg = field(default_factory=lambda: ActionCfg("body", neck_preview_steps=BODY_V5_NECK_PREVIEW_STEPS))
     observations: ObservationCfg = field(default_factory=lambda: ObservationCfg(True, 1.5, head_hand_conditioning=True, current_head_hand_state=True))
