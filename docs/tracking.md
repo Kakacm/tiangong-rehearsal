@@ -79,6 +79,8 @@
 
 `body_v5` 的身体控制器读取 64 维身体 FSQ、十帧 93 维身体本体状态，以及当前帧头手的 14 个相对中立位角度和 14 个缩放角速度，共 1,022 维，输出 29 路身体动作。每个控制步，手指跟踪下一帧参考角，颈部从该帧再预览 40 ms。训练和部署共用这条取帧规则。[控制器](../src/tiangong_rehearsal/tracking/models/sonic.py) · [伺服目标](../src/tiangong_rehearsal/tracking/mdp/actions.py)
 
+参考中的两只脚底距地面均在 25 mm 内且脚踝速度均不超过 0.12 m/s 时，`body_v5` 追踪横向重心、离地较高的脚以及左右髋、膝、踝的俯仰角差。角差以当帧参考为目标，允许 3° 偏差。评估用四个物理子步累积的左右脚地面法向冲量计算承重占比，同时记录弱侧低于 10% 的帧占比和腿部角差误差。用 `TIANGONG_TRACKING_CORPUS` 指定包含 `motion/` 与 `S3/index.json` 的数据目录，实际索引路径和哈希会写入 `setup.json`。
+
 训练默认从零初始化身体策略、critic 和世界模型。热启动可使用相同网络宽度的 v3 或旧版 v5。v3 初始化新增的 28 列为零，旧版 v5 保留身体列和最近一帧头手实测列。课程按本阶段迭代数计时，前 3,000 轮把漂移上限从 1.0 m 收紧到 0.5 m，推力从 0.5 倍线性升至原值。[预设](../src/tiangong_rehearsal/tracking/config/presets.py) · [检查点](../src/tiangong_rehearsal/tracking/runners/checkpoints.py)
 
 在 v3 第 2,000 轮检查点抽取 48 段共 2,304 个窗口，旧身体编码器只输出一个 token。量化前的绝对值范围为 11.3 到 34.3，浮点数下直接对饱和的 tanh 反传会得到零。v5 身体编码器沿用 FSQ 库的前向输出，反传用等价的指数公式计算 tanh 导数。该计算保留微小梯度，旧检查点上不同动作能否重新得到不同 token 仍需另行实测。[量化计算](../src/tiangong_rehearsal/tracking/models/sonic.py)
