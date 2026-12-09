@@ -36,8 +36,10 @@ class BodyTokenProbe:
         other = {k: v.roll(shift, 0) for k, v in ref.items()}
         _, swapped = encode(other)
         batch = torch.cat((token, swapped)).flatten(1)
-        hist = history.flatten(1).repeat(2, 1)
-        a, b = policy.control(torch.cat((batch, hist), 1)).chunk(2)
+        hist = history.repeat(2, 1, 1)
+        hh = ref.get("head_hand_tokens")
+        hh_batch = None if hh is None else hh.repeat(2, 1)
+        a, b = policy.execute(batch, hist, hh_batch).chunk(2)
         delta = a - b
         quantizer_input = policy.quantizer_input(h).float()
         discrete = token if policy.quantized else policy.fsq.quantize(quantizer_input)
