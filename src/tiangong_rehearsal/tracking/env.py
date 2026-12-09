@@ -101,6 +101,9 @@ class TrackingEnv:
             j = next(i for i, label in enumerate(robot.joint_label) if label.rsplit("/", 1)[-1] == name)
             robot.joint_velocity_limit[robot.joint_qd_start[j]] = self.meta["parameters"][name]["velocity_limit_sim"]
         builder.replicate(robot, count)
+        if count > 1 and len(set(builder.body_label)) != len(builder.body_label):
+            per_world = len(builder.body_label) // count
+            builder.body_label = [f"world_{i // per_world}/{label}" for i, label in enumerate(builder.body_label)]
         self.sim.reset()
         self.model = self.manager.get_model()
         self.mj = mujoco.MjModel.from_xml_path(str(asset/"robot.xml"))
