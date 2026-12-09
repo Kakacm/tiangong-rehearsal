@@ -1,4 +1,4 @@
-"""Interactive local playback of captured physics, including a camera centered on the hands."""
+"""Interactive local playback of captured physics, one clip after another, with a camera on the hands."""
 from queue import SimpleQueue
 import time
 
@@ -26,25 +26,65 @@ def set_view(handle,clip,track,hands):
         cam.distance = max(.48,1.65*np.linalg.norm(hi-lo))
 
 
-def view_clip(clip):
+NEXT = (glfw.KEY_PAGE_DOWN,glfw.KEY_EQUAL)
+PREVIOUS = (glfw.KEY_PAGE_UP,glfw.KEY_MINUS)
+LABELS = {"reference":"Retarget reference","robot":"Robot encoder","human":"Human encoder"}
+
+
+def load(items, position, step):
+    """The nearest loadable clip from `position` in the direction of `step`."""
+    from .policy import Clip
+    for attempt in range(len(items)):
+        n = (position+attempt*step)%len(items)
+        try:
+            return Clip(items[n]["capture"],items[n]["index"]),n
+        except (ValueError,FileNotFoundError) as error:
+            print(f"Skipping {items[n]['capture'].name} clip {items[n]['index']+1}: {error}",flush=True)
+    raise ValueError("No clip in the playlist can be shown")
+
+
+def title(clip, items, position):
+    item = items[position]
+    metric = lambda v: "—" if v is None else f"{v:.0f} mm"
+    return (f"[{position+1}/{len(items)}]  {item['role']}  {clip.held['vendor']}  {clip.held['source'][-8:]}  "
+            f"{item['capture'].name}#{item['index']+1}\n"
+            f"{clip.n*clip.dt:.1f} s   tip P95 {metric(item['tip'])}   drift P95 {metric(item['drift'])}   "
+            f"{'completed' if item['finished'] else 'fell'}")
+
+
+def view_clips(items, position=0):
+    clip, position = load(items,position,1)
+    while clip is not None:
+        clip, position = session(clip,items,position)
+
+
+def session(clip, items, position):
+    """Play clips in one window until it closes, or until a clip needs a different robot model."""
     events = SimpleQueue()
-    track, cursor = 1, float(clip.n//2)
-    playing, hands, speed = False, False, .2
+    track, cursor = 1, 0.
+    playing, hands, speed = True, False, 1.
     previous = time.monotonic()
     shown = None
-    with mj.viewer.launch_passive(clip.model,clip.data,key_callback=events.put,
+    model, data = clip.model, clip.data
+    with mj.viewer.launch_passive(model,data,key_callback=events.put,
                                   show_left_ui=False,show_right_ui=False) as viewer:
-        with viewer.lock():
-            set_view(viewer,clip,track,False)
+        focus_changed = True
         while viewer.is_running():
             now = time.monotonic()
             if playing:
                 cursor = (cursor+(now-previous)*speed/clip.dt)%(clip.n+1)
             previous = now
-            focus_changed = False
             while not events.empty():
                 key = events.get()
-                if key in (glfw.KEY_1,glfw.KEY_2,glfw.KEY_3):
+                if key in NEXT+PREVIOUS:
+                    new, position = load(items,(position+(1 if key in NEXT else -1))%len(items),1 if key in NEXT else -1)
+                    if new.model is not model:
+                        return new, position
+                    new.data = data
+                    clip, cursor, shown = new, 0., None
+                    track = min(track,len(clip.tracks)-1)
+                    focus_changed = True
+                elif key in (glfw.KEY_1,glfw.KEY_2,glfw.KEY_3):
                     track = min(key-glfw.KEY_1,len(clip.tracks)-1)
                     focus_changed |= hands
                 elif key==glfw.KEY_SPACE:
@@ -66,17 +106,20 @@ def view_clip(clip):
                     viewer.opt.geomgroup[:] = clip.options.geomgroup
                     viewer.opt.sitegroup[:] = 0
                     clip.set_pose(frame,track)
-                    clip.data.time = frame*clip.dt
-                    mj.mj_forward(clip.model,clip.data)
+                    data.time = frame*clip.dt
+                    mj.mj_forward(model,data)
                     viewer.user_scn.ngeom = 0
                     clip.decorate(viewer.user_scn,frame,track)
-                label = {"reference":"Retarget reference","robot":"Robot encoder","human":"Human encoder"}[clip.tracks[track]]
-                viewer.set_texts((None,None,f"{clip.stem}  |  {label}\n"
-                                  f"{frame*clip.dt:.2f} s   {speed:g}x   {'Playing' if playing else 'Paused'}\n"
+                tracks = "    ".join(f"{i+1}: {t}" for i,t in enumerate(clip.tracks))
+                viewer.set_texts((None,None,f"{title(clip,items,position)}\n"
+                                  f"{LABELS[clip.tracks[track]]}   {frame*clip.dt:.2f} s   {speed:g}x   {'Playing' if playing else 'Paused'}\n"
+                                  "PgDn / =: next clip    PgUp / -: previous clip\n"
                                   "Space: play/pause    [ / ]: step    H: hands    S: speed\n"
-                                  "    ".join(f"{i+1}: {t}" for i,t in enumerate(clip.tracks))+"    Drag: rotate    Scroll: zoom",None))
+                                  f"{tracks}    Drag: rotate    Scroll: zoom",None))
                 viewer.sync()
                 if shown is None:
-                    print(f"Local MuJoCo viewer ready: {clip.stem}, frame {frame}, track {label}",flush=True)
+                    print(title(clip,items,position).replace("\n","  |  "),flush=True)
                 shown = state
+                focus_changed = False
             time.sleep(.015 if playing else .05)
+    return None, position

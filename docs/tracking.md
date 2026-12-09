@@ -96,6 +96,7 @@ SuperMimic 先将物理转移写入回放，再用连续 8 个状态拟合 7 次
 | 构建参考缓存、拟合并确认手角 | `python -m tiangong_rehearsal.tracking.calibration.data`、`python -m tiangong_rehearsal.tracking.calibration.hands --help` |
 | 训练前软硬件检查、生成服务器传输清单 | `bash scripts/server_check.sh --help`、`python -m tiangong_rehearsal.tracking.tools.prepare_server --help` |
 | 导出物理轨迹、回看整机和手形、画回报曲线 | `python -m tiangong_rehearsal.tracking.capture43`、`python -m tiangong_rehearsal.tracking.visualization.policy`、`python -m tiangong_rehearsal.tracking.visualization.hands`、`python -m tiangong_rehearsal.tracking.visualization.rewards` |
+| 录制整库或抽样片段、在一个窗口里逐条翻看 | `capture43 --corpus --out <目录>`（`--roles`、`--sample`、`--max-seconds`）；`visualization.policy --capture <文件或目录> view --sort tip`，PgDn/PgUp 切换 |
 | 手在连续有效段的执行情况 | `python -m tiangong_rehearsal.tracking.tools.hand_eval`、`python -m tiangong_rehearsal.tracking.tools.hand_stats` |
 | 训练曲线同步到 W&B | `--wandb-project`、`--wandb-group`、`--wandb-name`，实现见 [W&B 记录](../src/tiangong_rehearsal/tracking/runners/wandb_log.py) |
 | 扩展清单与独立重复 | `python -m tiangong_rehearsal.tracking.runners.repeatability --help`、`python -m tiangong_rehearsal.tracking.evaluate43 --help` |
