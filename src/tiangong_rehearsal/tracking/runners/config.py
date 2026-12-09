@@ -74,6 +74,8 @@ def parse_args(argv=None) -> RunConfig:
     )
     policy.add_argument("--hand-geometry", choices=("landmarks", "retarget"))
     policy.add_argument("--fsq", action=argparse.BooleanOptionalAction, help="32-level FSQ token, as in SONIC")
+    policy.add_argument("--token-norm", choices=("none", "layernorm", "rmsnorm"), help="Normalize each body token slot before FSQ or tanh")
+    policy.add_argument("--token-hinge-weight", type=float, help="Body encoder penalty on raw coordinates beyond ±1.5")
     policy.add_argument("--full-width", action=argparse.BooleanOptionalAction)
     policy.add_argument("--codec", type=Path)
     policy.add_argument("--unified-config", type=Path, help="S0-B alignment YAML with paired_window_dir")

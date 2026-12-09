@@ -3,6 +3,7 @@
 import math
 
 import torch
+import torch.nn.functional as F
 from omegaconf import OmegaConf
 from torch import nn
 from vector_quantize_pytorch import FSQ
@@ -203,7 +204,16 @@ class BodySonic(TokenPolicy):
     proprio_dim = BODY_PROPRIO
     encoders = ("robot",)
 
-    def __init__(self, quantized=False, small=False, head_hand_conditioning=False, head_hand_tokens=False, current_head_hand_state=False):
+    def __init__(
+        self,
+        quantized=False,
+        small=False,
+        head_hand_conditioning=False,
+        head_hand_tokens=False,
+        current_head_hand_state=False,
+        token_norm="none",
+        token_hinge_weight=0.0,
+    ):
         super().__init__()
         if head_hand_tokens and not head_hand_conditioning:
             raise ValueError("Head/hand tokens require head/hand proprioceptive conditioning")
@@ -221,7 +231,18 @@ class BodySonic(TokenPolicy):
         self.kin = block(SLOT_DIM, BODY_ROBOT, encoder, time_in=TOKEN_SLOTS, time_out=HISTORY)
         self.fsq = self._quantizer()
         self.quantized = quantized
+        if token_norm not in ("none", "layernorm", "rmsnorm") or not math.isfinite(token_hinge_weight) or token_hinge_weight < 0:
+            raise ValueError("Invalid body token normalization or hinge weight")
+        self.token_norm = token_norm
         self.aux_weights = {"recon": AUX["recon"]}
+        if token_hinge_weight:
+            self.aux_weights["token_hinge"] = token_hinge_weight
+
+    def quantizer_input(self, raw):
+        # Fixed unit scale and no affine parameters, independently for each slot.
+        if self.token_norm == "rmsnorm":
+            return F.rms_norm(raw.float(), (SLOT_DIM,), eps=1e-5)
+        return F.layer_norm(raw.float(), (SLOT_DIM,)) if self.token_norm == "layernorm" else raw
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         key = prefix + "control.module.0.weight"
@@ -241,10 +262,11 @@ class BodySonic(TokenPolicy):
             state_dict[key] = torch.cat((weight[:, : self.base_inputs], weight[:, -servo_width:]), dim=1)
         return super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
-    def code(self, h):
+    def code(self, raw):
+        h = self.quantizer_input(raw)
         if self.head_hand_conditioning and self.quantized and h.requires_grad and torch.is_grad_enabled():
-            return _BodyFSQ.apply(h.float(), self.fsq).to(h.dtype)
-        return super().code(h)
+            return _BodyFSQ.apply(h.float(), self.fsq).to(raw.dtype)
+        return super().code(h).to(raw.dtype)
 
     def execute(self, body_token, history, head_hand_token=None):
         inputs = [body_token, history[..., :BODY_PROPRIO].flatten(-2)]
@@ -256,12 +278,16 @@ class BodySonic(TokenPolicy):
 
     def commands(self, ref, root_R, history, branch=None, auxiliary=False, per_sample=False):
         target = body_features(ref, root_R)
-        token = self.code(self.robot(target.contiguous()))
+        raw = self.robot(target.contiguous())
+        token = self.code(raw)
         action = self.execute(token.flatten(-2), history, ref.get("head_hand_tokens"))
         losses = {}
         if auxiliary:
             reconstruction = (self.kin(token.contiguous()) - target).square().mean((-1, -2))
             losses = {"recon": reconstruction if per_sample else reconstruction.mean()}
+            if "token_hinge" in self.aux_weights:
+                hinge = (raw.float().abs() - 1.5).relu().square().mean((-2, -1))
+                losses["token_hinge"] = hinge if per_sample else hinge.mean()
         return action, None, losses
 
 
@@ -275,9 +301,21 @@ def build_policy(
     head_hand_conditioning=False,
     head_hand_tokens=False,
     current_head_hand_state=False,
+    token_norm="none",
+    token_hinge_weight=0.0,
 ):
     if mode == "body":
-        return BodySonic(quantized, small, head_hand_conditioning, head_hand_tokens, current_head_hand_state)
+        return BodySonic(
+            quantized,
+            small,
+            head_hand_conditioning,
+            head_hand_tokens,
+            current_head_hand_state,
+            token_norm,
+            token_hinge_weight,
+        )
+    if token_norm != "none" or token_hinge_weight:
+        raise ValueError("Token stability options apply only to the body encoder")
     if mode == "passthrough":
         return PassthroughSonic(quantized, small, hand_weight, hand_geometry, context_dim)
     raise ValueError(f"Unsupported action mode {mode!r}")
@@ -297,4 +335,6 @@ def policy_from_config(config):
         conditioned,
         head_hand_tokens=conditioned and cfg.task.action.head_hand == "decoder",
         current_head_hand_state=cfg.task.observations.current_head_hand_state,
+        token_norm=cfg.algo.token_norm,
+        token_hinge_weight=cfg.algo.token_hinge_weight,
     )

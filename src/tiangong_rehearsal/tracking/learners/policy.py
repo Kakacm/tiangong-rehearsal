@@ -67,6 +67,7 @@ def imagined_push(timer, step, generator, scale):
 
 class ActorCriticPolicyLearner:
     def __init__(self, policy, task, dynamics, ctx_dim, lr=2e-4):
+        self.encoder_gradient_probe = None
         self.policy = policy
         self.task = task
         self.dynamics = dynamics
@@ -163,6 +164,8 @@ class ActorCriticPolicyLearner:
             -1
         ] * continues * bootstrap
         regularizer = (rollout.aux_loss * valid).sum(0)
+        if self.encoder_gradient_probe is not None:
+            self.encoder_gradient_probe.before(-returns.mean(), regularizer.mean())
         return (-returns + regularizer).mean(), reward
 
     def _gradient_check(self, last_reward, rollout):
@@ -227,5 +230,7 @@ class ActorCriticPolicyLearner:
         loss, actor_reward = self._actor_objective(rollout, start, bootstrap)
         gradients = self._gradient_check(actor_reward[-1], rollout) if check_grad else None
         optimizer_step(learner_utils, self.actor_optimizers, loss, self.policy.parameters(), 1.0, 0.1)
+        if self.encoder_gradient_probe is not None:
+            self.encoder_gradient_probe.after()
         self._fit_critic(rollout, current, tail, start["end"], max_return, generator)
         return float(rollout.reward[rollout.valid].detach().mean()), gradients

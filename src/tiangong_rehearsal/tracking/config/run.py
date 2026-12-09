@@ -17,6 +17,8 @@ class AlgoCfg:
     context_dim: int = 16
     hand_weight: float = 100.0
     hand_geometry: str = "landmarks"
+    token_norm: Literal["none", "layernorm", "rmsnorm"] = "none"
+    token_hinge_weight: float = 0.0
     fsq: bool = False
     full_width: bool = False
     codec: Path | None = None
