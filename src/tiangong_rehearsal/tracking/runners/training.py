@@ -38,6 +38,9 @@ from .collection import PhysicalCollector
 from ..config.run import RunConfig
 from .evaluation import evaluate
 from .wandb_log import WandbLog
+from .token_probe import BodyTokenProbe
+from ..learners.encoder_gradient_probe import EncoderGradientProbe
+from ..models.sonic import body_features
 
 
 class TrackingRunner:
@@ -86,6 +89,22 @@ class TrackingRunner:
         self._print_evaluation("baseline", self.summary["before"])
         self.collector = PhysicalCollector(self.task, self.bank, self.domain, stream_seed + 19)
         self._initialize_learners(weights, source)
+        self.token_probe = None
+        if self.task.action_mode == "body" and self.dynamics is not None:
+            self.summary["diagnostic_initial_hashes"] = {
+                "policy": self.initial_hash, "world": weight_hash(self.dynamics), "critic": weight_hash(self.critic)
+            }
+            self.summary["replay_placement"] = "host" if self.replay.host else "device"
+        if self.task.action_mode == "body" and rank == 0:
+            self.token_probe = BodyTokenProbe(self.held, self.policy, self.task.scale)
+        self.encoder_gradient_probe = None
+        if os.environ.get("TIANGONG_BODY_GRADIENT_PROBE") == "1":
+            if self.task.action_mode != "body" or self.dynamics is None:
+                raise ValueError("Gradient attribution needs the body token probe and the imagined actor")
+            panel = body_features(self.token_probe.reference, self.token_probe.root).contiguous() if rank == 0 else None
+            self.encoder_gradient_probe = EncoderGradientProbe(self.policy, self.actor_learner.actor_optimizers, panel)
+            self.actor_learner.encoder_gradient_probe = self.encoder_gradient_probe
+            self.summary["encoder_gradients"] = "four-rank mean before clipping; same-state one-step optimizer attribution"
         atomic_json(output / "setup.json", self.summary)
         self.wandb = WandbLog(config, self.summary, rank)
 
@@ -173,7 +192,7 @@ class TrackingRunner:
             )
             self.summary["warm_start"] = dict(**source, all_tensors_verified=True)
         self.summary["world_before"] = self.world_learner.diagnose(self.tape, self.domain.context)
-        self.replay = ReplayBuffer(self.config.algo.buffer_steps)
+        self.replay = ReplayBuffer(self.config.algo.buffer_steps, host=os.environ.get("TIANGONG_HOST_REPLAY") == "1")
 
     def _evaluate(self, record=False):
         return evaluate(
@@ -402,6 +421,10 @@ class TrackingRunner:
                 free, total = torch.cuda.mem_get_info()
                 self.peak_device_bytes = max(self.peak_device_bytes, total - free)
                 record = self._record(iteration, rows, terms, world_loss, policy_metric)
+                if self.token_probe is not None:
+                    record["token"] = self.token_probe.record(self.policy, self.bank, rows[-1])
+                if self.encoder_gradient_probe is not None and self.rank == 0:
+                    record["encoder_gradient"] = self.encoder_gradient_probe.metrics
                 log.write(json.dumps(record, allow_nan=False) + "\n")
                 self.wandb.train(record, self.phase_seconds)
                 if iteration == 1 or iteration % 10 == 0:

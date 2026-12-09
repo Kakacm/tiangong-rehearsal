@@ -54,7 +54,7 @@ def load_warm_start(config, index_digest):
     saved = load_run_config(parent)
     if saved.task.action.mode != config.task.action.mode:
         raise ValueError("Warm-start model configuration differs for action_mode")
-    for key in ("fsq", "full_width", "wm_width", "hand_geometry"):
+    for key in ("fsq", "token_norm", "full_width", "wm_width", "hand_geometry"):
         if getattr(saved.algo, key) != getattr(config.algo, key):
             raise ValueError(f"Warm-start model configuration differs for {key}")
     if config.task.action.mode == "passthrough" and saved.algo.context_dim != config.algo.context_dim:

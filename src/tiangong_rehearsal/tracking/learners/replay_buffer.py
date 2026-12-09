@@ -4,14 +4,18 @@ import torch
 
 
 class ReplayBuffer:
-    def __init__(self, steps):
+    def __init__(self, steps, host=False):
+        self.host = host
         self.steps = steps
         self.total = 0
         self.arr = {}
 
     def add(self, row):
         if not self.arr:
-            self.arr = {k: x.new_empty((self.steps,) + x.shape) for k, x in row.items() if k != "mu"}
+            self.arr = {
+                k: x.new_empty((self.steps,) + x.shape, device="cpu" if self.host and k != "done" else x.device)
+                for k, x in row.items() if k != "mu"
+            }
         for k, arr in self.arr.items():
             arr[self.total % self.steps].copy_(row[k])
         self.total += 1
@@ -45,7 +49,13 @@ class ReplayBuffer:
         return time, env
 
     def fields(self, time, env, keys):
-        return {k: self.arr[k][time, env] for k in keys}
+        if not self.host:
+            return {k: self.arr[k][time, env] for k in keys}
+        cpu_time, cpu_env = time.cpu(), env.cpu()
+        return {
+            k: self.arr[k][time, env] if k == "done" else self.arr[k][cpu_time, cpu_env].to(time.device)
+            for k in keys
+        }
 
 
 def scheduled_actions(last, now, delay):

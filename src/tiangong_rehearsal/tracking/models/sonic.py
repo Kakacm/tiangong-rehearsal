@@ -1,6 +1,9 @@
 """Paired reference encoders → shared continuous/FSQ token → control and kinematic decoders."""
 
+import math
+
 import torch
+import torch.nn.functional as F
 from omegaconf import OmegaConf
 from torch import nn
 from vector_quantize_pytorch import FSQ
@@ -179,7 +182,7 @@ class BodySonic(TokenPolicy):
     proprio_dim = BODY_PROPRIO
     encoders = ("robot",)
 
-    def __init__(self, quantized=False, small=False):
+    def __init__(self, quantized=False, small=False, token_norm="none", token_hinge_weight=0.0):
         super().__init__()
         encoder, controller = _widths(small)
         self.robot = block(BODY_ROBOT, SLOT_DIM, encoder, time_in=HISTORY, time_out=TOKEN_SLOTS)
@@ -187,22 +190,43 @@ class BodySonic(TokenPolicy):
         self.kin = block(SLOT_DIM, BODY_ROBOT, encoder, time_in=TOKEN_SLOTS, time_out=HISTORY)
         self.fsq = self._quantizer()
         self.quantized = quantized
+        if token_norm not in ("none", "layernorm", "rmsnorm") or not math.isfinite(token_hinge_weight) or token_hinge_weight < 0:
+            raise ValueError("Invalid body token normalization or hinge weight")
+        self.token_norm = token_norm
         self.aux_weights = {"recon": AUX["recon"]}
+        if token_hinge_weight:
+            self.aux_weights["token_hinge"] = token_hinge_weight
+
+    def quantizer_input(self, raw):
+        # Fixed unit scale and no affine parameters, independently for each slot.
+        if self.token_norm == "rmsnorm":
+            return F.rms_norm(raw.float(), (SLOT_DIM,), eps=1e-5)
+        return F.layer_norm(raw.float(), (SLOT_DIM,)) if self.token_norm == "layernorm" else raw
+
+    def code(self, raw):
+        return super().code(self.quantizer_input(raw)).to(raw.dtype)
 
     def commands(self, ref, root_R, history, branch=None, auxiliary=False, per_sample=False):
         target = body_features(ref, root_R)
-        token = self.code(self.robot(target.contiguous()))
+        raw = self.robot(target.contiguous())
+        token = self.code(raw)
         action = self.control(torch.cat((token.flatten(-2), history.flatten(-2)), -1))
         losses = {}
         if auxiliary:
             reconstruction = (self.kin(token.contiguous()) - target).square().mean((-1, -2))
             losses = {"recon": reconstruction if per_sample else reconstruction.mean()}
+            if "token_hinge" in self.aux_weights:
+                hinge = (raw.float().abs() - 1.5).relu().square().mean((-2, -1))
+                losses["token_hinge"] = hinge if per_sample else hinge.mean()
         return action, None, losses
 
 
-def build_policy(mode, quantized, small, hand_weight=100.0, hand_geometry="landmarks", context_dim=16):
+def build_policy(mode, quantized, small, hand_weight=100.0, hand_geometry="landmarks", context_dim=16,
+                 token_norm="none", token_hinge_weight=0.0):
     if mode == "body":
-        return BodySonic(quantized, small)
+        return BodySonic(quantized, small, token_norm, token_hinge_weight)
+    if token_norm != "none" or token_hinge_weight:
+        raise ValueError("Token stability options apply only to the body encoder")
     if mode == "passthrough":
         return PassthroughSonic(quantized, small, hand_weight, hand_geometry, context_dim)
     raise ValueError(f"Unsupported action mode {mode!r}")
@@ -212,5 +236,6 @@ def policy_from_config(config):
     """Resolve saved and current run settings through the same checkpoint-compatible factory."""
     cfg = load_run_config(config)
     return build_policy(
-        cfg.task.action.mode, cfg.algo.fsq, not cfg.algo.full_width, cfg.algo.hand_weight, cfg.algo.hand_geometry, cfg.algo.context_dim
+        cfg.task.action.mode, cfg.algo.fsq, not cfg.algo.full_width, cfg.algo.hand_weight, cfg.algo.hand_geometry, cfg.algo.context_dim,
+        cfg.algo.token_norm, cfg.algo.token_hinge_weight,
     )
