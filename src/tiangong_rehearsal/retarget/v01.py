@@ -12,6 +12,7 @@ from time import perf_counter
 import numpy as np
 
 from .. import paths
+from .balance import balance_qpos
 from .camera_chain import (CameraChain, LEAN_WEIGHT, POSITION_WEIGHT, ROLL_WEIGHT, YAW_WEIGHT, SMOOTH_TIME_S,
                            WAIST_RANGE, WAIST_ACCEL_DEG_S2)
 from .groot2 import fit_hands
@@ -122,6 +123,7 @@ def solve_segment(rec, a, b, chain, dex, folder, common, *, video_clock=None):
         temporal_metrics["joint_jump_before_dynamics"] = jump
         temporal_info["control_arm_acceleration_peak_rad_s2"] = control_peak
     arms_end = perf_counter()
+    q, _, balance_info = balance_qpos(chain.rig.model, q)
     robot, tips, metrics = replay(chain, q, human, k, valid, targets.valid, goals, sew, times)
     if profile == PROFILE:
         jump = (metrics["arm_speed_ratio"] > .5+1.e-7).any(axis=(1,2))

@@ -32,6 +32,9 @@ def support_edges(rig, data):
 def replay(chain, qpos, human, k, valid, fit_valid, source_targets, sew, times):
     rig, n = chain.rig, len(qpos)
     model, d = rig.model, rig.data()
+    if n:
+        d.qpos[:] = qpos[0]
+        mj.mj_kinematics(model, d)
     edges = support_edges(rig, d)
     sites = np.array([limb.tips[:2] for limb in rig.limbs])
     robot = np.tile(np.eye(4), (n, 1, 1))
