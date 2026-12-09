@@ -1,6 +1,7 @@
 """Local MuJoCo playback of recorded 43-drive closed-loop poses and synchronized head video."""
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
 import json
 from pathlib import Path
 import subprocess
@@ -38,6 +39,20 @@ def dot(scene, p, color, radius):
     scene.ngeom += 1
 
 
+@lru_cache(maxsize=None)
+def cached_sha(path):
+    return sha(path)
+
+
+MODELS = {}
+
+
+def load_model(xml, digest):
+    if digest not in MODELS:
+        MODELS[digest] = mj.MjModel.from_xml_path(str(xml))
+    return MODELS[digest]
+
+
 class Clip:
     def __init__(self, capture, index):
         self.index = index
@@ -64,10 +79,10 @@ class Clip:
             raise ValueError("Discontinuous physical replay")
         self.stem = f"{index+1:02d}_{self.held['vendor']}_{self.held['source'][-8:]}"
         archive = DATA / self.held["archive"]
-        if sha(archive)!=self.held["sha256"]:
+        if cached_sha(archive)!=self.held["sha256"]:
             raise ValueError(f"Source fingerprint mismatch for {archive}")
         xml = archive.parent/"robot_head.xml"
-        self.xml_sha = sha(xml)
+        self.xml_sha = cached_sha(xml)
         with np.load(archive) as z:
             if str(z["model_xml_sha256"])!=self.xml_sha:
                 raise ValueError("Visual model differs from retarget")
@@ -81,7 +96,7 @@ class Clip:
             self.pts = z["head_video_pts"][sl][ix]
             self.source_frames = z["frame_index"][sl][ix]
             self.clock_error_ms = float(np.abs(self.clock-ns[ix]).max()*1e-6)
-        self.model = m = mj.MjModel.from_xml_path(str(xml))
+        self.model = m = load_model(xml,self.xml_sha)
         names = metadata["hinge_names"]
         order = [*range(7),*[7+names.index(m.joint(j).name) for j in range(1,m.njnt)]]
         if sorted(order)!=list(range(raw_q.shape[-1])):
@@ -101,7 +116,8 @@ class Clip:
         self.options.geomgroup[:] = 0
         self.options.geomgroup[[0,2]] = 1
         self.options.sitegroup[:] = 0
-        self.view = fit_view(m,self.q.reshape(-1,m.nq),W,H,azimuth=145,elevation=-10)
+        poses = self.q.reshape(-1,m.nq)
+        self.view = fit_view(m,poses[::max(1,len(poses)//600)],W,H,azimuth=145,elevation=-10)
         self.fk_error_mm = 0.
 
     def set_pose(self, t, track):
@@ -210,6 +226,35 @@ def render_clip(job):
     return info
 
 
+def playlist(path, roles=None, order="file"):
+    """Every clip in a capture file, or in all capture files below a folder, as (capture, index, summary)."""
+    files = [path] if path.is_file() else sorted(path.rglob("*.npz"))
+    items = []
+    for capture in files:
+        with np.load(capture) as z:
+            if "metadata" not in z.files:
+                continue
+            meta = json.loads(str(z["metadata"]))
+        tracks = meta.get("order",["reference","robot","human"])
+        for i,held in enumerate(meta["heldout"]):
+            role = held.get("role","heldout")
+            if roles and role not in roles:
+                continue
+            episode = meta["metrics"][tracks[1]]["episodes"][i]
+            items.append(dict(capture=capture,index=i,role=role,finished=episode["finished"],
+                              tip=episode.get("tip_p95_mm"),drift=episode.get("xy_drift_p95_mm")))
+    worst = lambda name: lambda item: -(item[name] if item[name] is not None and np.isfinite(item[name]) else -np.inf)
+    if order=="tip":
+        items.sort(key=worst("tip"))
+    elif order=="drift":
+        items.sort(key=worst("drift"))
+    elif order=="fall":
+        items.sort(key=lambda item: (item["finished"],worst("tip")(item)))
+    if not items:
+        raise ValueError(f"No captured clips under {path}")
+    return items
+
+
 def render_all(capture,jobs):
     with np.load(capture) as z:
         meta = json.loads(str(z["metadata"]))
@@ -232,15 +277,20 @@ def render_all(capture,jobs):
 
 if __name__ == "__main__":
     p=argparse.ArgumentParser()
-    p.add_argument("--capture",type=Path,default=OUT/"rollouts.npz")
+    p.add_argument("--capture",type=Path,default=OUT/"rollouts.npz",help="Capture file; view also accepts a folder of them")
     sub=p.add_subparsers(dest="mode",required=True)
     render=sub.add_parser("render")
     render.add_argument("--jobs",type=int,default=4)
     view=sub.add_parser("view")
-    view.add_argument("--clip",type=int,default=1,help="One-based clip index in the evaluation manifest")
+    view.add_argument("--clip",type=int,default=1,help="One-based position in the playlist to start from")
+    view.add_argument("--roles",nargs="+",help="Only clips of these corpus roles")
+    view.add_argument("--sort",choices=("file","tip","drift","fall"),default="file",
+                      help="Playlist order: as stored, worst fingertip P95, worst drift P95, or falls first")
     args=p.parse_args()
     if args.mode=="render":
         render_all(args.capture.resolve(),args.jobs)
     else:
-        from .viewer import view_clip
-        view_clip(Clip(args.capture,args.clip-1))
+        from .viewer import view_clips
+        items = playlist(args.capture,args.roles,args.sort)
+        print(f"{len(items)} clips in the playlist",flush=True)
+        view_clips(items,args.clip-1)

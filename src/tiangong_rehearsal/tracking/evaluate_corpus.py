@@ -110,7 +110,7 @@ def plan_spans(index, roles, keep, sample, seed):
 
 
 @torch.no_grad()
-def rollout(task, bank, policy, delays, max_steps=None):
+def rollout(task, bank, policy, delays, max_steps=None, on_step=None):
     """Return per-step metrics (T, spans, M), the scored-step mask (T, spans), falls and path lengths."""
     from .mdp.context import wrist_camera
     from .mdp.terminations import fall_margins
@@ -156,6 +156,8 @@ def rollout(task, bank, policy, delays, max_steps=None):
         wrist = wrist_camera(bp, br, camera, camera_rotation)[0]
         ref_wrist = wrist_camera(ref_bp, ref_br, ref["c"][next_frame], ref["cr"][next_frame])[0]
         scored = alive & (t < steps)
+        if on_step is not None:
+            on_step(br[:, 7], ref_br[:, 7], camera_rotation, ref["cr"][next_frame], scored, spans)
         values.append(
             torch.stack(
                 (
@@ -234,7 +236,7 @@ def span_rows(manifest, roles, values, scored, fell, path, planned):
     return rows, traces
 
 
-def worker(plan_path, shard, part):
+def worker(plan_path, shard, part, *, task_factory=None, on_step=None):
     from isaaclab.app import launch_simulation
 
     from .env import TrackingEnv, draw_delays, physics_config
@@ -261,7 +263,7 @@ def worker(plan_path, shard, part):
         env = TrackingEnv(sim, plan["envs"], seed=cfg.algo.seed, servo=cfg.task.servo)
         if env.meta["xml_sha256"] != setup["asset"]:
             raise ValueError("Physical asset fingerprint mismatch")
-        task = TrackingTask(env, cfg.task)
+        task = (task_factory or TrackingTask)(env, cfg.task)
         policy = tracking_policy(cfg).to(device)
         if cfg.algo.unified_config:
             task.paired_window_dir = policy.net.cfg.paired_window_dir
@@ -276,7 +278,7 @@ def worker(plan_path, shard, part):
             selection = [(records[i], records[i]["spans"][j]) for i, j, _ in batch]
             bank = task.reference_bank(selection)
             delays = draw_delays(env.drives, len(selection), generator, device, env.servo)
-            values, scored, fell, path, planned = rollout(task, bank, policy, delays, plan["max_steps"])
+            values, scored, fell, path, planned = rollout(task, bank, policy, delays, plan["max_steps"], **({"on_step": on_step} if on_step else {}))
             roles = [role for *_, role in batch]
             batch_rows, batch_traces = span_rows(bank.manifest, roles, values, scored, fell, path, planned)
             for lane, row in enumerate(batch_rows):
