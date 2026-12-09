@@ -229,7 +229,10 @@ def test_v5_from_scratch_and_relative_preset_round_trip():
     assert cfg.algo.warm_start is None
     assert cfg.task.action.head_hand == "reference" and cfg.task.action.head_hand_checkpoint is None
     assert cfg.task.action.neck_preview_steps == 2
-    assert cfg.task.observations.head_hand_conditioning and cfg.task.rewards == BodyV3().rewards
+    assert cfg.task.observations.head_hand_conditioning
+    inherited = BodyV3().rewards
+    assert set(cfg.task.rewards) == set(inherited) | {"bilateral_stance"}
+    assert all(cfg.task.rewards[name] == term for name, term in inherited.items())
     policy = policy_from_config(cfg)
     assert policy.control.module[0].in_features == 1022 and policy.head_hand_token_dim == 0
 
