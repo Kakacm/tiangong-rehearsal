@@ -1,6 +1,5 @@
 """Tiangong's 43-drive interface to the Newton plant and differentiable forward kinematics."""
 
-import numpy as np
 import torch
 import warp as wp
 
@@ -10,22 +9,11 @@ from ..config.task import DEFAULT_ACTION, TaskCfg
 from ..mdp.actions import ACTIONS, direct_head_hand_targets
 from ..mdp.context import RewardContext
 from ..mdp.manager import RewardManager
-from .kinematics import CollisionProxy, Kinematics, mesh_points, wrist_points
+from ..mdp.rewards import bilateral_stance
+from .kinematics import CollisionProxy, Kinematics, sole_corners, support_geometry, wrist_points
 from .reference_bank import ReferenceMotionBank
 from .rewards import imagined_actor_reward
 from .state import proprio, proprio_dim, rot, split, state
-
-
-def sole_corners(fk):
-    corners = []
-    for side in ("l", "r"):
-        gid = fk.model.geom(f"ankle_roll_{side}_link_geom_1").id
-        vert = mesh_points(fk.model, gid)
-        sole = vert[vert[:, 2] <= vert[:, 2].min() + 0.005]
-        xy = (sole[:, :2] - sole[:, :2].mean(0)) / np.maximum(np.ptp(sole[:, :2], axis=0), 1e-6)
-        tips = np.argmax(xy @ np.array([[1, 1, -1, -1], [1, -1, 1, -1]]), axis=0)
-        corners.append(sole[tips])
-    return fk.tensor(corners)
 
 
 class TrackingTask:
@@ -67,7 +55,8 @@ class TrackingTask:
         )
         self.position_links = [self.fk.body_indices.index(m.body(n).id) for n in links]
         names = env.drives
-        self.sole = sole_corners(self.fk)
+        self.sole = self.fk.sole_corners
+        self.track_support = any(term.func is bilateral_stance for term in cfg.rewards.values())
         self.mj_driver = []
         self.mj_mul = []
         for i in range(1, m.njnt):
@@ -200,8 +189,9 @@ class TrackingTask:
         geom["clearance"] = self.proxy.distance(p, R)
         geom["cost"] = geom["clearance"].clamp_max(0).square()
         geom["wrist"] = wrist_points(c, cr, tips, p[..., self.fk.wrists, :], R[..., self.fk.wrists, :, :])
-        feet = [3, 6]
-        geom["sole"] = geom["bp"][..., feet, :].unsqueeze(-2) + self.sole @ geom["br"][..., feet, :, :].mT
+        geom["sole"] = self.fk.soles(geom["bp"], geom["br"])
+        if self.track_support:
+            geom["support"] = support_geometry(self.fk.center_of_mass(p, R), geom["sole"])
         return geom
 
     def imagined_geom(self, s):

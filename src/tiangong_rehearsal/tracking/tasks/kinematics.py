@@ -28,6 +28,27 @@ def wrist_points(c, cr, tips, wp, wr):
     return (world - wp.unsqueeze(-2)) @ wr
 
 
+def sole_corners(fk):
+    corners = []
+    for side in ("l", "r"):
+        gid = fk.model.geom(f"ankle_roll_{side}_link_geom_1").id
+        vert = mesh_points(fk.model, gid)
+        sole = vert[vert[:, 2] <= vert[:, 2].min() + 0.005]
+        xy = (sole[:, :2] - sole[:, :2].mean(0)) / np.maximum(np.ptp(sole[:, :2], axis=0), 1e-6)
+        tips = np.argmax(xy @ np.array([[1, 1, -1, -1], [1, -1, 1, -1]]), axis=0)
+        corners.append(sole[tips])
+    return fk.tensor(corners)
+
+
+def support_geometry(com, sole):
+    """Both sole heights and the lateral COM fraction (zero at left, one at right)."""
+    left, right = sole[..., :2].mean(-2).unbind(-2)
+    axis = right - left
+    offset = com[..., :2] - 0.5 * (left + right)
+    fraction = 0.5 + (offset * axis).sum(-1) / axis.square().sum(-1).clamp_min(0.10**2)
+    return torch.cat((sole[..., 2].amin(-1), fraction.unsqueeze(-1)), dim=-1)
+
+
 class Kinematics:
     def __init__(self, asset=ASSET, device="cpu", dtype=torch.float32):
         asset = Path(asset)
@@ -36,6 +57,9 @@ class Kinematics:
         self.tensor = lambda arr: torch.as_tensor(np.asarray(arr), device=device, dtype=dtype)
         self.index = lambda arr: torch.as_tensor(arr, device=device, dtype=torch.long)
         self.drives = self.meta["drives"]
+        self.mass_fraction = self.tensor(m.body_mass / m.body_mass.sum())[:, None]
+        self.inertial_offset = self.tensor(m.body_ipos)
+        self.sole_corners = sole_corners(self)
         self.qids = np.asarray([m.joint(n).qposadr[0] for n in self.drives])
         self.tipbody = self.index([m.site(n).bodyid[0] for n in TIPS])
         self.tip_offset = self.tensor([m.site(n).pos for n in TIPS])
@@ -112,6 +136,14 @@ class Kinematics:
             pp.append(p)
             rr.append(R)
         return torch.cat(pp, -2)[..., self.order, :], torch.cat(rr, -3)[..., self.order, :, :]
+
+    def soles(self, body_p, body_R):
+        feet = [3, 6]  # ankle_roll_l_link, ankle_roll_r_link in body_indices
+        return body_p[..., feet, :].unsqueeze(-2) + self.sole_corners @ body_R[..., feet, :, :].mT
+
+    def center_of_mass(self, p, R):
+        inertial = p + (R @ self.inertial_offset[..., None]).squeeze(-1)
+        return (inertial * self.mass_fraction).sum(-2)
 
     def observations(self, p, R):
         c, rot = p[..., self.camera, :], R[..., self.camera, :, :]

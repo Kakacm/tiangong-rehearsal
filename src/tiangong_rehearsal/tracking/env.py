@@ -13,6 +13,15 @@ from .asset import ASSET, HAND, HEAD
 from .config.servo import ServosCfg
 
 
+def foot_ground_impulse(tags, world, impulse, count):
+    """Sum flat-floor normal impulses by world and foot, for either geom-pair ordering."""
+    first, second = tags.unbind(-1)
+    foot = torch.where(first == 1, second, torch.where(second == 1, first, 0))
+    bin_id = 2 * world + (foot == 3).long()
+    values = torch.where((foot == 2) | (foot == 3), impulse, 0.)
+    return impulse.new_zeros(2 * count).scatter_add_(0, bin_id, values).view(count, 2)
+
+
 class ServoFilter:
     def __init__(self, cfg, device):
         groups = [cfg.neck]*2 + [cfg.hand]*12
@@ -148,6 +157,14 @@ class TrackingEnv:
         labels = [self.model.shape_label[i].rsplit("/", 1)[-1] for i in shapes]
         self.geom_region = torch.tensor([int(self.mj.geom_contype[self.mj.geom(label).id])
                                          for label in labels], device=self.device)
+        names = ("retarget_support_floor", "ankle_roll_l_link_geom_1", "ankle_roll_r_link_geom_1")
+        if any(name not in labels for name in names):
+            raise ValueError("Missing floor or foot collision geom in compiled solver")
+        tag = {name: i + 1 for i, name in enumerate(names)}
+        self.support_geom = torch.tensor([tag.get(name, 0) for name in labels], device=self.device)
+        self.foot_impulse = torch.zeros((self.count, 2), device=self.device)
+        self.contact_dt = float(self.solver.mjw_model.opt.timestep.numpy().reshape(-1)[0])
+        self.nominal_support_ns = float(self.mj.body_mass.sum() * abs(self.mj.opt.gravity[2]) * 4 * self.contact_dt)
         self.contact_ids = wp.from_torch(torch.arange(self.solver.mjw_data.contact.geom.shape[0],
                                            device=self.device, dtype=torch.int32))
         self.forces = wp.empty(self.contact_ids.shape, dtype=wp.spatial_vector, device=self.device)
@@ -176,11 +193,14 @@ class TrackingEnv:
         d, n = self.solver.mjw_data, self.count
         mjw.contact_force(self.solver.mjw_model, d, self.contact_ids, False, self.forces)
         ids = wp.to_torch(self.contact_ids)
-        pair = self.geom_region[wp.to_torch(d.contact.geom).long().clamp(0, len(self.geom_region)-1)]
-        active = (ids < wp.to_torch(d.nacon)[0]) & ((pair[:, 0] * pair[:, 1]) == 8) & (pair.max(dim=1).values == 4)
-        force = torch.where(active, wp.to_torch(self.forces)[:, 0].clamp_min(0) * .005, 0.)
+        geom = wp.to_torch(d.contact.geom).long().clamp(0, len(self.geom_region)-1)
+        pair = self.geom_region[geom]
+        live = ids < wp.to_torch(d.nacon)[0]
+        arm_torso = ((pair[:, 0] * pair[:, 1]) == 8) & (pair.max(dim=1).values == 4)
+        normal = torch.where(live, wp.to_torch(self.forces)[:, 0].clamp_min(0) * self.contact_dt, 0.)
         world = wp.to_torch(d.contact.worldid).long().clamp(0, n-1)
-        return torch.zeros(n, device=self.device).scatter_reduce_(0, world, force, reduce="amax")
+        self.foot_impulse.add_(foot_ground_impulse(self.support_geom[geom], world, normal, n))
+        return normal.new_zeros(n).scatter_reduce_(0, world, torch.where(arm_torso, normal, 0.), reduce="amax")
 
     def coordinates(self):
         state = self.manager.get_state_0()
@@ -216,6 +236,8 @@ class TrackingEnv:
             command = self.filter.apply(command, self.queue.history[0], self.servo_age)
             self.servo_age += 1
         impulses, actual = [], []
+        if measure:
+            self.foot_impulse.zero_()
         for _ in range(4):
             target = self.queue.push(command)
             self.ctrl[:, self.drive_target] = target

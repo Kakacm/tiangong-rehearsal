@@ -36,7 +36,7 @@ def evaluate(task, bank, policy, seed, horizon, record=False, trace=False, quali
     duration = torch.zeros(env.count, device=env.device)
     returns = torch.zeros(env.count, device=env.device)
     initial_xy = current[:, :2].clone()
-    metrics = EvaluationMetrics(bank, initial_xy, quality, policy.encoders, task.cfg.terminations)
+    metrics = EvaluationMetrics(bank, initial_xy[paired], quality, policy.encoders, task.cfg.terminations)
     if record:
         tape = {"states": [current[paired].clone()], "applied": [], "alive": []}
 
@@ -68,7 +68,10 @@ def evaluate(task, bank, policy, seed, horizon, record=False, trace=False, quali
             tape["alive"].append(alive[paired].clone())
         returns += torch.where(alive, reward, 0.0)
         duration += alive
-        metrics.observe(current, actual, next_frame, hand, alive, contact)
+        metrics.observe(current[paired], {k: v[paired] for k, v in actual.items()}, next_frame[paired],
+                        None if hand is None else hand[paired], alive[paired], contact[paired],
+                        foot_impulse=env.foot_impulse[paired], floor=env.meta["floor_z"],
+                        nominal=env.nominal_support_ns)
         alive &= ~fall
         history = history_step(history, task.proprio(current, action))
         previous_action = action

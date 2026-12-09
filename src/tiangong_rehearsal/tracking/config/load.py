@@ -17,7 +17,7 @@ FUNCTIONS = {f"mdp.rewards.{fn.__name__}": fn for fn in (
     r.body_position, r.body_orientation, r.body_velocity, r.body_angular_velocity, r.root_height, r.root_orientation,
     r.camera_position, r.camera_orientation, r.action_rate, r.joint_limit, r.collision_cost, r.arm_torso_clearance,
     r.fixed_world_positions, r.camera_fingertips, r.wrist_position, r.wrist_orientation,
-    r.joint_group, r.foot_slip, r.pelvis_offset, r.root_planar_velocity, r.feet_planted,
+    r.joint_group, r.foot_slip, r.pelvis_offset, r.root_planar_velocity, r.feet_planted, r.bilateral_stance,
 )}
 
 

@@ -9,7 +9,7 @@ import torch
 
 from ..asset import DATA, sha
 from ..reference import OFFSETS, read_source, read_span
-from .kinematics import wrist_points
+from .kinematics import support_geometry, wrist_points
 from ..config.load import legacy_task_cfg
 from ..config.task import DEFAULT_ACTION, ActionCfg
 from ..mdp.manager import RewardManager
@@ -108,6 +108,7 @@ class ReferenceMotionBank:
                 )
             )
         self.arr = {k: on_device(np.concatenate(v, axis=0)) for k, v in groups.items()}
+        del groups
         self.offset = on_device(OFFSETS)
         self.starts = on_device(start)
         self.ends = self.starts + on_device(length) - 1
@@ -121,10 +122,12 @@ class ReferenceMotionBank:
         self.bin_clip, self.bin_start, self.bin_stop = on_device(bins).T.long()
         self.bin_return = torch.zeros(len(bins), device=device)
         self.bin_avg = torch.full((len(bins),), 1 / len(bins), device=device)
-        arrays = defaultdict(list)
+        # Write directly into the final tensors. Lists of FK views would retain full
+        # body transforms and concatenation would temporarily duplicate the corpus.
+        block = 4096
         with torch.no_grad():
-            for i in range(0, pos, 512):
-                a = slice(i, i + 512)
+            for i in range(0, pos, block):
+                a = slice(i, i + block)
                 p, R = fk.forward(self.arr["root_p"][a], self.arr["root_R"][a], self.arr["q"][a])
                 c, cr, tips = fk.observations(p, R)
                 geom = {
@@ -135,9 +138,12 @@ class ReferenceMotionBank:
                     "tips": tips,
                 }
                 geom["wrist"] = wrist_points(c, cr, tips, p[:, fk.wrists], R[:, fk.wrists])
-                for k, x in geom.items():
-                    arrays[k].append(x)
-        self.arr.update({k: torch.cat(v) for k, v in arrays.items()})
+                sole = fk.soles(geom["bp"], geom["br"])
+                geom["support"] = support_geometry(fk.center_of_mass(p, R), sole)
+                for key, value in geom.items():
+                    if i == 0:
+                        self.arr[key] = value.new_empty((pos, *value.shape[1:]))
+                    self.arr[key][a].copy_(value)
 
     def window(self, f, supervision=False):
         at = f.unsqueeze(-1) + self.offset

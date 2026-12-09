@@ -12,13 +12,13 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
-from .asset import DATA, RUNS, sha
+from .asset import CORPUS, DATA, RUNS, sha
 
 DT = 20_000_000
 OFFSETS = np.arange(10, dtype=np.int64) * 5
 LOOK = int(OFFSETS[-1])
 MAX_GAP = 50_000_000
-OUT = RUNS/"S3"
+OUT = (DATA if CORPUS else RUNS) / "S3"
 
 
 def support_ranges(ns, frames, ok, visible):

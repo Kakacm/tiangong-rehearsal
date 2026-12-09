@@ -150,3 +150,22 @@ def feet_planted(ctx, speed_scale, height_scale):
     error = (ctx.now["bp"][..., FEET, :2] - ctx.prev["bp"][..., FEET, :2] - step[..., :2]) / DT
     height = ctx.now["bp"][..., FEET, 2] - target[..., 2]
     return torch.expm1(-(error.square().sum(-1) / speed_scale**2 + height.square() / height_scale**2)).mean(-1)
+
+
+def reference_double_support(ref, frame, floor):
+    # Each destination frame follows a frame in the same reference span.
+    heights = ref["support"][frame][..., :2]
+    delta = ref["bp"][frame[..., None], FEET] - ref["bp"][(frame - 1)[..., None], FEET]
+    return ((heights - floor).abs().amax(-1) <= 0.025) & (delta.square().sum(-1).amax(-1) <= (0.12 * DT)**2)
+
+
+def bilateral_stance(ctx, share_tolerance, share_scale, lift_tolerance, lift_scale):
+    target = ctx.ref["support"][ctx.next_frame]
+    measured = ctx.now["support"]
+    active = reference_double_support(ctx.ref, ctx.next_frame, ctx.task.env.meta["floor_z"])
+    # Allow the reference's own weight shift while both feet should stay planted.
+    lateral = ((measured[..., 2] - target[..., 2].clamp(0.30, 0.70)).abs() - share_tolerance).relu()
+    lift = ((measured[..., :2] - target[..., :2]).amax(-1) - lift_tolerance).relu()
+    cost = torch.hypot(torch.ones_like(lateral), lateral / share_scale) - 1
+    cost += torch.hypot(torch.ones_like(lift), lift / lift_scale) - 1
+    return torch.where(active, -cost, 0.)

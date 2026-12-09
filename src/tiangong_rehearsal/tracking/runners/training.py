@@ -110,6 +110,7 @@ class TrackingRunner:
                 str(path.relative_to(PACKAGE)): sha(path) for path in package_sources()
             },
             "init_sha256": sha(initial_path),
+            "reference_index": str((REFERENCE_DIR / "index.json").resolve()),
             "index_sha256": index_digest,
             "eval_panel_sha256": sha(self.config.eval.eval_panel) if self.config.eval.eval_panel else None,
             "physical_readback": self.domain.audit,

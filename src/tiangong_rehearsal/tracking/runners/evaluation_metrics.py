@@ -7,6 +7,7 @@ import torch
 
 from .hand_metrics import visibility_metrics
 from ..config.terms import TerminationCfg
+from ..mdp.rewards import reference_double_support
 from ..tasks.rewards import (
     aligned_body_positions,
     fall_margins,
@@ -36,6 +37,21 @@ def clip_balanced_p95(values):
     return float(observations[order[index]]), used
 
 
+def support_summary(impulses, eligible, nominal):
+    """A step is supported above 20% body weight. Shares use both floor impulses."""
+    total = impulses.sum(-1)
+    loaded = eligible & (total >= 0.20 * nominal) & (total > 0)
+    left = impulses[..., 0][loaded] / total[loaded]
+    return {
+        "reference_stance_steps": int(eligible.sum()),
+        "loaded_steps": int(loaded.sum()),
+        "low_total_load_fraction": float(1 - loaded.sum() / eligible.sum()) if eligible.any() else None,
+        "mean_left_share": float(left.mean()) if left.size else None,
+        "mean_right_share": float((1 - left).mean()) if left.size else None,
+        "weak_foot_below_10pct_fraction": float((np.minimum(left, 1 - left) < 0.10).mean()) if left.size else None,
+    }
+
+
 class EvaluationMetrics:
     def __init__(self, bank, initial_xy, quality=False, encoders=("robot", "human"), terminations=None):
         self.terminations = terminations if terminations is not None else TerminationCfg()
@@ -62,7 +78,7 @@ class EvaluationMetrics:
         ).items():
             self.terms[name].append(value[: self.lanes].clone())
 
-    def observe(self, state, geometry, frame, decoded_hand, alive, contact):
+    def observe(self, state, geometry, frame, decoded_hand, alive, contact, *, foot_impulse=None, floor=None, nominal=None):
         ref = self.bank.arr
         joints = split(state).joint_pos
         visible = ref["human"][frame, -2:].bool() & alive[:, None]
@@ -73,6 +89,10 @@ class EvaluationMetrics:
             target = aligned_body_positions(root.position, ref["root_p"][frame], yaw, ref["bp"][frame])
             body_mm = (geometry["bp"] - target).norm(dim=-1) * 1000
             series["body_mm"].append(body_mm.masked_fill(~alive[..., None], float("nan")))
+        if foot_impulse is not None:
+            self.nominal_support_ns = nominal
+            series["foot_impulse"].append(foot_impulse.clone())
+            series["reference_stance"].append(reference_double_support(ref, frame, floor))
         series["alive"].append(alive.clone())
         series["impulse"].append(contact.amax(-1))
         series["drift"].append(torch.linalg.vector_norm(state[:, :2] - self.initial_xy, dim=-1) * 1000)
@@ -129,6 +149,9 @@ class EvaluationMetrics:
             "axis_p95_deg": float(np.nanpercentile(data["axis"][:, lane], 95)),
             "joint_rmse_rad": float(np.nanmean(data["joint_mse"][:, lane]) ** 0.5),
         }
+        if "foot_impulse" in data:
+            row["foot_support"] = support_summary(data["foot_impulse"][:, lane],
+                valid & data["reference_stance"][:, lane], self.nominal_support_ns)
         if "wrist" in data:
             for key, points in (("camera", tips), ("wrist", data["wrist"][:, lane])):
                 row[f"{key}_tip_p95_mm"] = dict(
@@ -174,6 +197,10 @@ class EvaluationMetrics:
                 "mean_survival_s": float(duration[lanes].mean() * DT),
                 "completed": int(finished[lanes].sum()),
             }
+            if "foot_impulse" in data:
+                eligible = data["alive"][:, lanes] & data["reference_stance"][:, lanes]
+                result[branch]["foot_support"] = support_summary(
+                    data["foot_impulse"][:, lanes], eligible, self.nominal_support_ns)
             if self.quality:
                 active = data["alive"][:, lanes]
                 drift = np.where(active, data["drift"][:, lanes], np.nan)

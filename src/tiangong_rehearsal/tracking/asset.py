@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -13,7 +14,8 @@ from scipy.spatial import ConvexHull
 from .. import paths
 
 RUNS = paths.DATA / "tracking"
-DATA = paths.DATA / "m2/human1m_100h"
+CORPUS = os.environ.get("TIANGONG_TRACKING_CORPUS")
+DATA = Path(CORPUS).expanduser().resolve() if CORPUS else paths.DATA / "m2/human1m_100h"
 ASSET = RUNS / "S2/asset"
 BODY = paths.DEX_BODY / "dex_hands.xml"
 IDS = paths.DEX_BODY / "dex_identified.json"
